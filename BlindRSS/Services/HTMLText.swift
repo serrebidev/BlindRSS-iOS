@@ -44,8 +44,11 @@ enum HTMLText {
 
     static func plainText(from html: String?) -> String {
         guard var text = html, !text.isEmpty else { return "" }
-        // Drop script/style bodies entirely.
-        for tag in ["script", "style"] {
+        // Drop script/style bodies entirely. <video>/<audio> inner content is
+        // the fallback for players without media support: WordPress puts a
+        // bare <a href=x.mp4>x.mp4</a> there, read as a URL line mid-article
+        // (Windows Latest report, 2026-11-30).
+        for tag in ["script", "style", "video", "audio"] {
             while let open = text.range(of: "<\(tag)", options: .caseInsensitive),
                   let close = text.range(of: "</\(tag)>", options: .caseInsensitive, range: open.upperBound..<text.endIndex) {
                 text.removeSubrange(open.lowerBound..<close.upperBound)

@@ -235,6 +235,18 @@ final class HTMLTextTests: XCTestCase {
     func testPlainTextBlocksSplitByLine() {
         XCTAssertEqual(HTMLText.blocks(fromPlainText: "One\n\nTwo").map(\.text), ["One", "Two"])
     }
+
+    func testPlainTextDropsVideoFallbackLink() {
+        // Windows Latest (WordPress [video] shortcode) feed body.
+        let mp4 = "https://www.windowslatest.com/wp-content/uploads/2026/09/Code-in-the-new-Copilot-app.mp4"
+        let html = "<p>Lets everyone build their own solutions.</p><div class=\"wp-video\">"
+            + "<video class=\"wp-video-shortcode\" controls=\"controls\"><source type=\"video/mp4\" src=\"\(mp4)?_=2\" />"
+            + "<a href=\"\(mp4)\">\(mp4)</a></video></div><p>That era is behind us.</p>"
+        let text = HTMLText.plainText(from: html)
+        XCTAssertFalse(text.contains(".mp4"), text)
+        XCTAssertTrue(text.contains("Lets everyone build their own solutions."), text)
+        XCTAssertTrue(text.contains("That era is behind us."), text)
+    }
 }
 
 final class OPMLServiceTests: XCTestCase {
