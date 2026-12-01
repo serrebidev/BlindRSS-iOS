@@ -233,8 +233,17 @@ extension HTMLText {
     /// then emits the winning container plus its qualifying siblings in
     /// order. Stripping every tag of the whole page, as before, read out
     /// menus, footers, and cookie banners.
-    static func articleBlocks(fromPage html: String) -> [ReaderBlock] {
-        let root = DOMNode.parse(html)
+    static func articleBlocks(fromPage html: String, url: String = "") -> [ReaderBlock] {
+        let host = URL(string: url)?.host?.lowercased() ?? ""
+        let root = DOMNode.parse(html, prune: SiteRules.pruner(host: host))
+        if SiteRules.matches(host, "theregister.com") || SiteRules.matches(host, "theregister.co.uk"),
+           let story = SiteRules.registerBlocks(root) {
+            return story
+        }
+        return SiteRules.cleaned(scoredBlocks(root), host: host)
+    }
+
+    private static func scoredBlocks(_ root: DOMNode) -> [ReaderBlock] {
         var candidates: [DOMNode] = []
         root.collect(into: &candidates) { ["article", "main", "div", "section"].contains($0.tag) }
         var best: DOMNode?
@@ -293,6 +302,129 @@ extension HTMLText {
     fileprivate static let inlineJunkPattern = "related|comment|share|social|advert|promo|cookie|popup|newsletter|subscribe"
 }
 
+/// Desktop site rules (core/article_extractor.py, core/utils.py
+/// strip_css_quizzes): page furniture that scoring cannot tell from prose.
+private enum SiteRules {
+    static func matches(_ host: String, _ domain: String) -> Bool {
+        host == domain || host.hasSuffix("." + domain)
+    }
+
+    private static let skyLabel = "^\\s*more\\s+from\\s+sky\\s+news(?:\\s+entertainment)?\\s*"
+    /// The inline widget flattened to one line: label, colon, headlines.
+    private static let skyFlat = skyLabel + "[:\\u2013\\u2014-]\\s*\\S"
+    /// The trailing related-stories heading on a line of its own.
+    private static let skyHeading = skyLabel + "[:\\u2013\\u2014-]?\\s*$"
+    private static let quizWrappers: Set<String> = ["html", "body", "main", "article", "form"]
+
+    private static func found(_ pattern: String, in text: String) -> Bool {
+        text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// Subtrees removed before scoring.
+    static func pruner(host: String) -> (DOMNode) -> Bool {
+        var sections: [String] = []
+        if matches(host, "rebelnews.com") { sections.append("posts-profile") }
+        if matches(host, "thepostmillennial.com") { sections.append("contributions-container") }
+        let sky = matches(host, "news.sky.com")
+        return { node in
+            // CSS-only quizzes (How-To Geek div.vq): one container holding
+            // three or more radio groups. Fewer are polls, ratings or tabs.
+            if node.radioNames.count >= 3, !quizWrappers.contains(node.tag),
+               !node.contains(where: { $0.tag == "article" || $0.tag == "main" }) {
+                return true
+            }
+            if node.tag == "section", !sections.isEmpty,
+               node.attributes.split(separator: " ").contains(where: { sections.contains(String($0)) }) {
+                return true
+            }
+            // Sky's mid-article widget: label, <br>, teaser links in one block.
+            if sky, ["p", "h2", "h3", "h4", "div"].contains(node.tag) {
+                let lines = node.text.split(separator: "\n")
+                if let first = lines.first, found(skyLabel + "[:\\u2013\\u2014-]", in: String(first)),
+                   lines.count > 1 || found(skyFlat, in: String(first)) {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
+    /// Trailing promo footers and related-story lines, by host. Never
+    /// returns nothing: a rule that would empty the article is skipped.
+    static func cleaned(_ blocks: [ReaderBlock], host: String) -> [ReaderBlock] {
+        var removals: [String] = [], drops: [String] = [], truncations: [String] = []
+        if matches(host, "9to5mac.com") {
+            removals = ["FTC:\\s*We\\s+use\\s+income\\s+earning\\s+auto\\s+affiliate\\s+links\\..*?More\\.",
+                        "You(?:\u{2019}|')re\\s+reading\\s+9to5Mac\\s*(?:\u{2014}|-).*?(?:loop\\.|channel)",
+                        "Check\\s+out\\s+our\\s+exclusive\\s+stories,.*?(?:channel|loop\\.)"]
+            truncations = ["^Worth\\s+checking\\s+out\\s+on\\s+Amazon\\b",
+                           "^Follow\\s+[A-Z][^:\\n]{0,60}:\\s*(?:Threads|Bluesky|Instagram|Mastodon)\\b"]
+        } else if matches(host, "9to5google.com") {
+            truncations = ["^Join\\s+9to5Google\\s+Pro\\s+to\\s+get\\s+more\\b"]
+        } else if matches(host, "9to5toys.com") {
+            truncations = ["^You(?:\u{2019}|')re\\s+reading\\s+9to5Toys\\s*(?:\u{2014}|-)"]
+        } else if matches(host, "thepostmillennial.com") {
+            truncations = ["^Join\\s+and\\s+support\\s+independent\\s+free\\s+thinkers!"]
+        } else if matches(host, "news.sky.com") {
+            drops = [skyFlat]
+            truncations = [skyHeading]
+        }
+        var out = blocks
+        if !removals.isEmpty {
+            out = out.compactMap { block in
+                var text = block.text
+                for pattern in removals {
+                    text = text.replacingOccurrences(of: "(?s)" + pattern, with: "", options: [.regularExpression, .caseInsensitive])
+                }
+                text = text.trimmingCharacters(in: .whitespaces)
+                return text.isEmpty ? nil : ReaderBlock(isHeading: block.isHeading, text: text)
+            }
+        }
+        if !drops.isEmpty {
+            let kept = out.filter { block in !drops.contains { found($0, in: block.text) } }
+            if !kept.isEmpty { out = kept }
+        }
+        for pattern in truncations {
+            if let index = out.firstIndex(where: { found(pattern, in: $0.text) }), index > 0 {
+                out = Array(out[..<index])
+            }
+        }
+        return out.isEmpty ? blocks : out
+    }
+
+    private static let registerKickers: Set<String> = [
+        "security", "ai + ml", "ai and ml", "software", "systems", "networks", "storage",
+        "devops", "personal tech", "science", "offbeat", "on-prem", "off-prem", "special features",
+        "bootnotes", "emergent tech", "public sector", "legal", "cso", "spotlight",
+    ]
+
+    /// The Register: the story is the <article> with the most paragraph
+    /// text; the generic scorer picks the "MOST POPULAR" teaser rail.
+    static func registerBlocks(_ root: DOMNode) -> [ReaderBlock]? {
+        var articles: [DOMNode] = []
+        root.collect(into: &articles) { $0.tag == "article" }
+        func paragraphLength(_ node: DOMNode) -> Int {
+            var paragraphs: [DOMNode] = []
+            node.collect(into: &paragraphs) { $0.tag == "p" }
+            return paragraphs.reduce(0) { $0 + $1.text.count }
+        }
+        guard let story = articles.max(by: { paragraphLength($0) < paragraphLength($1) }) else { return nil }
+        var leaves: [DOMNode] = []
+        story.collect(into: &leaves) { node in
+            (node.tag == "p" || node.tag == "li") && !node.contains(where: { $0.tag == "p" || $0.tag == "li" })
+        }
+        var blocks: [ReaderBlock] = []
+        for leaf in leaves {
+            let text = leaf.text.replacingOccurrences(of: "\n", with: " ")
+                .replacingOccurrences(of: "\\s+([,.;:!?])", with: "$1", options: .regularExpression)
+            if text.isEmpty { continue }
+            if blocks.isEmpty, registerKickers.contains(text.lowercased()) { continue }
+            blocks.append(ReaderBlock(isHeading: false, text: text))
+        }
+        return blocks.reduce(0, { $0 + $1.text.count }) >= 300 ? blocks : nil
+    }
+}
+
 /// Minimal HTML tree, just enough for article extraction without a
 /// third-party parser. Tolerates unclosed tags the way pages need: an end
 /// tag closes up to its matching open tag, a stray one is ignored.
@@ -310,6 +442,8 @@ private final class DOMNode {
     private(set) var linkLength = 0
     private(set) var paragraphScore = 0.0
     private(set) var hasBlockDescendant = false
+    /// Distinct `name`s of radio inputs directly inside this element.
+    var radioNames: Set<String> = []
 
     init(tag: String, attributes: String) {
         self.tag = tag
@@ -328,7 +462,7 @@ private final class DOMNode {
     private static let closesParagraph: Set<String> = blockTags.union(["div", "ul", "ol", "table", "section", "article",
                                                                       "main", "form", "hr", "figure", "dl"])
 
-    static func parse(_ html: String) -> DOMNode {
+    static func parse(_ html: String, prune: ((DOMNode) -> Bool)? = nil) -> DOMNode {
         let bytes = Array(html.utf8)
         let count = bytes.count
         let root = DOMNode(tag: "#root", attributes: "")
@@ -404,6 +538,11 @@ private final class DOMNode {
                 stack[stack.count - 1].children.append(.text(String(lineBreak)))
                 continue
             }
+            if name == "input" {
+                let raw = String(decoding: bytes[(nameStart + 5)..<tagEnd], as: UTF8.self)
+                if let group = radioName(raw) { stack[stack.count - 1].radioNames.insert(group) }
+                continue
+            }
             if voidTags.contains(name) { continue }
             let rawAttributes = String(decoding: bytes[(nameStart + name.utf8.count)..<tagEnd], as: UTF8.self)
             if closesParagraph.contains(name), stack.count > 1, stack[stack.count - 1].tag == "p" {
@@ -425,8 +564,34 @@ private final class DOMNode {
             if !selfClosing, stack.count < 400 { stack.append(node) }
         }
         flushText(upTo: count)
+        if let prune { root.prune(prune) }
         root.measure()
         return root
+    }
+
+    /// Removes matching subtrees, outermost first, before measuring.
+    private func prune(_ shouldDrop: (DOMNode) -> Bool) {
+        children.removeAll { child in
+            if case .node(let node) = child { return shouldDrop(node) }
+            return false
+        }
+        for case .node(let node) in children { node.prune(shouldDrop) }
+    }
+
+    func contains(where matches: (DOMNode) -> Bool) -> Bool {
+        for case .node(let node) in children {
+            if matches(node) || node.contains(where: matches) { return true }
+        }
+        return false
+    }
+
+    private static func radioName(_ raw: String) -> String? {
+        guard raw.range(of: "\\btype\\s*=\\s*[\"']?radio\\b", options: [.regularExpression, .caseInsensitive]) != nil,
+              let match = raw.range(of: "\\bname\\s*=\\s*[\"']?[^\"'\\s>]+", options: [.regularExpression, .caseInsensitive])
+        else { return nil }
+        let value = raw[match].drop(while: { $0 != "=" }).dropFirst()
+            .trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+        return value.isEmpty ? nil : value
     }
 
     /// Text with HTML whitespace rules: runs of whitespace become one space,
@@ -532,4 +697,205 @@ private final class DOMNode {
     private static func lower(_ b: UInt8) -> UInt8 { (b >= 65 && b <= 90) ? b + 32 : b }
     private static func isLetter(_ b: UInt8) -> Bool { (b | 0x20) >= 97 && (b | 0x20) <= 122 }
     private static func isDigit(_ b: UInt8) -> Bool { b >= 48 && b <= 57 }
+}
+
+/// Pure halves of the desktop fetch fallback chain (article_extractor
+/// _fetch_page): live sources first, an archive copy last.
+enum FetchFallbacks {
+    /// Bot-check and block pages (desktop/Rust gate markers), never
+    /// article text.
+    private static let gateMarkers = [
+        "attention required! | cloudflare", "checking your browser before accessing", "cf-browser-verification",
+        "__cf_chl_", "cf_chl_opt", "enable javascript and cookies to continue", "ddos protection by cloudflare",
+        "performance & security by cloudflare", "we've detected unusual activity from your computer network",
+        "let us know you're not a robot", "please verify you are a human", "verify you are human",
+        "press & hold to confirm you", "please make sure your browser supports javascript and cookies",
+        "block reference id", "why have i been blocked", "access to this page has been denied",
+        "please complete the security check to access", "pardon our interruption",
+        "as you were browsing, something about your browser made us think you were a bot",
+        "performing security verification", "uses a security service to protect against malicious bots",
+        "while the website verifies you are not a bot", "geo.captcha-delivery.com", "ct.captcha-delivery.com",
+    ]
+
+    static func looksGated(_ page: String) -> Bool {
+        guard page.utf8.count < 60_000 else { return false }
+        let lower = page.lowercased()
+        return gateMarkers.contains { lower.contains($0) }
+    }
+
+    /// Sky's Akamai edge refuses apps; Google's English-to-English
+    /// translate proxy serves the live page with its markup intact.
+    static func skyTranslateURL(_ url: String) -> URL? {
+        guard var parts = URLComponents(string: url), parts.host?.lowercased() == "news.sky.com" else { return nil }
+        parts.host = "news-sky-com.translate.goog"
+        parts.scheme = "https"
+        parts.queryItems = (parts.queryItems ?? []) + [URLQueryItem(name: "_x_tr_sl", value: "auto"),
+                                                        URLQueryItem(name: "_x_tr_tl", value: "en"),
+                                                        URLQueryItem(name: "_x_tr_hl", value: "en")]
+        if parts.path.isEmpty { parts.path = "/" }
+        return parts.url
+    }
+
+    static func jinaURL(_ url: String) -> URL? {
+        let target = url.replacingOccurrences(of: "^https?://", with: "", options: .regularExpression)
+        return target.isEmpty ? nil : URL(string: "https://r.jina.ai/http://" + target)
+    }
+
+    /// Jina answers in Markdown; keep link labels, drop images, emphasis
+    /// and heading marks so no Markdown debris is read aloud.
+    static func jinaText(_ body: String) -> String {
+        var text = body
+        if let marker = text.range(of: "Markdown Content:") { text = String(text[marker.upperBound...]) }
+        var lines: [String] = []
+        for raw in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            var line = String(raw).trimmingCharacters(in: .whitespaces)
+            line = line.replacingOccurrences(of: "!\\[[^\\]]*\\]\\([^)]*\\)", with: "", options: .regularExpression)
+            line = line.replacingOccurrences(of: "\\[([^\\]]*)\\]\\([^)]*\\)", with: "$1", options: .regularExpression)
+            line = line.replacingOccurrences(of: "^[#> ]+", with: "", options: .regularExpression)
+            line = line.replacingOccurrences(of: "^[*-] ", with: "", options: .regularExpression)
+            line = line.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "__", with: "")
+            line = line.trimmingCharacters(in: .whitespaces)
+            if !line.isEmpty { lines.append(line) }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    static func smryURL(_ url: String) -> URL? {
+        var parts = URLComponents(string: "https://smry.ai/api/article/auto/stream")
+        parts?.queryItems = [URLQueryItem(name: "url", value: url), URLQueryItem(name: "uiLocale", value: "en")]
+        return parts?.url
+    }
+
+    /// The `data:` line whose JSON carries an "article": its plain text
+    /// (textContent, else content as HTML), at least 300 characters.
+    static func smryText(_ stream: String) -> String? {
+        for line in stream.split(separator: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("data:"),
+                  let data = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces).data(using: .utf8),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let article = json["article"] as? [String: Any] else { continue }
+            let plain = (article["textContent"] as? String) ?? HTMLText.plainText(from: article["content"] as? String)
+            let text = plain.trimmingCharacters(in: .whitespacesAndNewlines)
+            return text.count >= 300 ? text : nil
+        }
+        return nil
+    }
+
+    static func waybackLookupURL(_ url: String) -> URL? {
+        var parts = URLComponents(string: "https://archive.org/wayback/available")
+        parts?.queryItems = [URLQueryItem(name: "url", value: url)]
+        return parts?.url
+    }
+
+    /// The closest snapshot as raw `id_` (no Wayback toolbar), then as is.
+    static func waybackSnapshots(_ lookup: Data) -> [URL] {
+        guard let json = try? JSONSerialization.jsonObject(with: lookup) as? [String: Any],
+              let closest = (json["archived_snapshots"] as? [String: Any])?["closest"] as? [String: Any],
+              closest["available"] as? Bool == true, var snap = closest["url"] as? String else { return [] }
+        if snap.hasPrefix("http://") { snap = "https://" + snap.dropFirst(7) }
+        var raw = snap
+        if let match = snap.range(of: "/web/[0-9]{4,14}/", options: .regularExpression) {
+            raw = snap.replacingCharacters(in: match, with: String(snap[match].dropLast()) + "id_/")
+        }
+        return [raw, snap].compactMap(URL.init(string:)).reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
+    }
+}
+
+/// Show notes in an MP3's leading ID3 tag (desktop
+/// utils.embedded_id3_metadata): publishers put complete notes or
+/// transcripts in USLT, COMM or TXXX. Only the declared tag is read
+/// (1 MB cap), never the audio.
+enum ID3Notes {
+    struct Notes: Equatable { var title: String; var author: String; var content: String }
+    static let maxTag = 1_000_000
+    private static let usefulTXXX: Set<String> = ["description", "summary", "show notes", "shownotes", "transcript"]
+
+    static func isMP3(_ url: String) -> Bool {
+        URL(string: url)?.path.lowercased().hasSuffix(".mp3") ?? false
+    }
+
+    private static func syncsafe(_ b: [UInt8], _ o: Int) -> Int {
+        Int(b[o] & 0x7F) << 21 | Int(b[o + 1] & 0x7F) << 14 | Int(b[o + 2] & 0x7F) << 7 | Int(b[o + 3] & 0x7F)
+    }
+    private static func int32(_ b: [UInt8], _ o: Int) -> Int {
+        Int(b[o]) << 24 | Int(b[o + 1]) << 16 | Int(b[o + 2]) << 8 | Int(b[o + 3])
+    }
+    private static func decode(_ b: ArraySlice<UInt8>, _ encoding: UInt8) -> String {
+        guard !b.isEmpty else { return "" }
+        let data = Data(b)
+        let text: String?
+        switch encoding {
+        case 1: text = String(data: data, encoding: .utf16)
+        case 2: text = String(data: data, encoding: .utf16BigEndian)
+        case 3: text = String(data: data, encoding: .utf8)
+        default: text = String(data: data, encoding: .isoLatin1)
+        }
+        return (text ?? "").replacingOccurrences(of: "\u{0}", with: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    /// End of a terminated string from `from`, and where the next field starts.
+    private static func terminator(_ b: [UInt8], from: Int, _ encoding: UInt8) -> (end: Int, next: Int) {
+        var i = from
+        if encoding == 1 || encoding == 2 {
+            while i + 1 < b.count { if b[i] == 0 && b[i + 1] == 0 { return (i, i + 2) }; i += 2 }
+        } else {
+            while i < b.count { if b[i] == 0 { return (i, i + 1) }; i += 1 }
+        }
+        return (b.count, b.count)
+    }
+
+    /// Total tag length from its 10-byte header, or 0 without a usable tag.
+    static func tagLength(_ header: [UInt8]) -> Int {
+        guard header.count >= 10, header[0] == 0x49, header[1] == 0x44, header[2] == 0x33 else { return 0 }
+        let total = syncsafe(header, 6) + 10 + (header[5] & 0x10 != 0 ? 10 : 0)
+        return total <= 10 || total > maxTag ? 0 : total
+    }
+
+    static func parse(_ tag: [UInt8]) -> Notes? {
+        guard tagLength(tag) > 0, tag[3] == 3 || tag[3] == 4 else { return nil } // v2.2 has 3-letter ids
+        let v4 = tag[3] == 4
+        let end = min(tag.count, 10 + syncsafe(tag, 6))
+        var pos = 10
+        if tag[5] & 0x40 != 0, end >= 14 { pos += v4 ? syncsafe(tag, 10) : 4 + int32(tag, 10) }
+        var texts: [String: String] = [:]
+        var candidates: [String] = []
+        func add(_ text: String) { if !text.isEmpty, !candidates.contains(text) { candidates.append(text) } }
+        while pos + 10 <= end, tag[pos] != 0 {
+            let id = String(decoding: tag[pos..<pos + 4], as: UTF8.self)
+            let size = v4 ? syncsafe(tag, pos + 4) : int32(tag, pos + 4)
+            let format = tag[pos + 9]
+            var start = pos + 10
+            let stop = start + size
+            guard size > 0, stop <= end else { break }
+            pos = stop
+            // Compressed or encrypted frames need more machinery than notes are worth.
+            if v4 ? format & 0x0C != 0 : format & 0xC0 != 0 { continue }
+            if v4, format & 0x01 != 0 { start += 4 } // data length indicator
+            guard start < stop else { continue }
+            let f = Array(tag[start..<stop])
+            let encoding = f[0]
+            switch id {
+            case "TIT2", "TPE1", "TPE2":
+                if texts[id] == nil { texts[id] = decode(f[1...], encoding).replacingOccurrences(of: "\n", with: " ") }
+            case "USLT", "COMM":
+                guard f.count > 4 else { continue }
+                add(decode(f[terminator(f, from: 4, encoding).next...], encoding))
+            case "TXXX":
+                let desc = terminator(f, from: 1, encoding)
+                if usefulTXXX.contains(decode(f[1..<desc.end], encoding).lowercased()) {
+                    add(decode(f[desc.next...], encoding))
+                }
+            default: break
+            }
+        }
+        guard let content = candidates.max(by: { $0.count < $1.count }) else { return nil }
+        let author = texts["TPE1"].flatMap { $0.isEmpty ? nil : $0 } ?? texts["TPE2"] ?? ""
+        return Notes(title: texts["TIT2"] ?? "", author: author, content: content)
+    }
+
+    /// Reader paragraphs: authored HTML through plainText, else one per line.
+    static func blocks(_ notes: Notes) -> [ReaderBlock] {
+        let isHTML = notes.content.range(of: "<(p|br|a|div|li|ul|ol|h[1-6])\\b", options: [.regularExpression, .caseInsensitive]) != nil
+        return HTMLText.blocks(fromPlainText: isHTML ? HTMLText.plainText(from: notes.content) : notes.content)
+    }
 }

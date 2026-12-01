@@ -103,11 +103,19 @@ enum FullTextService {
     /// prefetching leaves it off and never downloads video.
     static func fetchFullText(articleID: String, url: String, feedText: String,
                               transcribeVideo: Bool = false) async throws -> FullText {
+        // A direct MP3 has no page to scrape, but its ID3 tag often carries
+        // the complete show notes (desktop embedded_id3_metadata).
+        if ID3Notes.isMP3(url), let mediaURL = URL(string: url) {
+            let blocks = await id3Notes(mediaURL).map(ID3Notes.blocks) ?? []
+            guard textLength(blocks) > 0 else { throw Failure.noArticle }
+            guard textLength(blocks) > feedText.count else { throw Failure.notLonger }
+            return FullText(blocks: blocks)
+        }
         var best: [ReaderBlock] = []
         var page: String?
         if articleID.hasPrefix("miniflux:"), let config = HostedConfig.load(), config.kind == .miniflux,
            let html = try? await minifluxContent(entryID: String(articleID.dropFirst("miniflux:".count)), config: config) {
-            best = HTMLText.articleBlocks(fromPage: html)
+            best = HTMLText.articleBlocks(fromPage: html, url: url)
         }
         // A thin server extraction is often only part of the article (the
         // site truncated what its fetcher saw), so anything short still
@@ -117,10 +125,16 @@ enum FullTextService {
             if let pageURL = URL(string: url), pageURL.scheme?.hasPrefix("http") == true {
                 do {
                     let html = try await fetchPage(pageURL)
+                    if FetchFallbacks.looksGated(html) { throw Failure.noArticle }
                     page = html
-                    let direct = HTMLText.articleBlocks(fromPage: html)
+                    let direct = HTMLText.articleBlocks(fromPage: html, url: url)
                     if textLength(direct) > textLength(best) { best = direct }
                 } catch { directError = error }
+                // Blocked or unreadable: the desktop fallback chain.
+                if textLength(best) < 200, !transcribeVideo || page == nil {
+                    let recovered = await fallbackBlocks(url: url)
+                    if textLength(recovered) > textLength(best) { best = recovered }
+                }
             } else if best.isEmpty {
                 throw Failure.noLink
             }
@@ -145,6 +159,66 @@ enum FullTextService {
         guard length >= 200 else { throw (directError as? Failure) ?? Failure.noArticle }
         guard length > feedText.count else { throw Failure.notLonger }
         return FullText(blocks: best)
+    }
+
+    /// Desktop _fetch_page fallbacks, live sources first: Sky's translate
+    /// proxy, the Jina and Smry readers, then the Wayback Machine. Each
+    /// body is re-checked so a gate served by a fallback is never shown.
+    private static func fallbackBlocks(url: String) async -> [ReaderBlock] {
+        func body(_ target: URL?, accept: String = "text/html,application/xhtml+xml") async -> String? {
+            guard let target else { return nil }
+            var request = URLRequest(url: target)
+            request.timeoutInterval = 30
+            request.setValue(accept, forHTTPHeaderField: "Accept")
+            guard let (data, response) = try? await URLSession.shared.data(for: request),
+                  (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? false else { return nil }
+            let text = decodePage(data, charset: response.textEncodingName)
+            return text.isEmpty || FetchFallbacks.looksGated(text) ? nil : text
+        }
+        if let html = await body(FetchFallbacks.skyTranslateURL(url)) {
+            let blocks = HTMLText.articleBlocks(fromPage: html, url: url)
+            if textLength(blocks) >= 200 { return blocks }
+        }
+        if let markdown = await body(FetchFallbacks.jinaURL(url), accept: "text/plain, text/markdown, */*;q=0.8") {
+            let blocks = HTMLText.blocks(fromPlainText: FetchFallbacks.jinaText(markdown))
+            if textLength(blocks) >= 200 { return blocks }
+        }
+        if let stream = await body(FetchFallbacks.smryURL(url), accept: "text/event-stream, application/json;q=0.9, */*;q=0.8"),
+           let text = FetchFallbacks.smryText(stream) {
+            return HTMLText.blocks(fromPlainText: text)
+        }
+        if let lookup = FetchFallbacks.waybackLookupURL(url),
+           let (data, _) = try? await URLSession.shared.data(from: lookup) {
+            for snapshot in FetchFallbacks.waybackSnapshots(data) {
+                if let html = await body(snapshot) {
+                    let blocks = HTMLText.articleBlocks(fromPage: html, url: url)
+                    if textLength(blocks) >= 200 { return blocks }
+                }
+            }
+        }
+        return []
+    }
+
+    /// One ranged request: the 10-byte header, then only the declared tag.
+    private static func id3Notes(_ url: URL) async -> ID3Notes.Notes? {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 20
+        request.setValue("bytes=0-\(ID3Notes.maxTag - 1)", forHTTPHeaderField: "Range")
+        guard let (stream, response) = try? await URLSession.shared.bytes(for: request),
+              (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? false else { return nil }
+        var tag: [UInt8] = []
+        var total = ID3Notes.maxTag
+        do {
+            for try await byte in stream {
+                tag.append(byte)
+                if tag.count == 10 {
+                    total = ID3Notes.tagLength(tag)
+                    if total == 0 { return nil }
+                }
+                if tag.count >= total { break }
+            }
+        } catch { return nil }
+        return tag.count >= total ? ID3Notes.parse(tag) : nil
     }
 
     private static func textLength(_ blocks: [ReaderBlock]) -> Int {

@@ -1079,3 +1079,94 @@ final class CloudBackoffTests: XCTestCase {
         XCTAssertEqual(AppleIntelligence.cloudBackoff(entitled: false), 7 * 24 * 3600)
     }
 }
+
+/// Desktop site rules, fetch fallbacks and ID3 show notes (parity port 2026-11-30).
+final class SiteRulesParityTests: XCTestCase {
+    private let para = String(repeating: "This is a long paragraph of real article text, with commas, to score. ", count: 3)
+
+    private func texts(_ html: String, _ url: String) -> [String] {
+        HTMLText.articleBlocks(fromPage: html, url: url).map(\.text)
+    }
+
+    func testSkyInlineWidgetDroppedProseKept() {
+        let page = "<html><body><article><p>\(para) Before.</p><p><strong>More from Sky News:</strong><br><a href='/a'>Musk pledges shares</a><br><a href='/b'>Crater left after test</a></p><p>\(para) After.</p><p>He said More from Sky News: is a label people know, in a sentence.</p></article></body></html>"
+        let out = texts(page, "https://news.sky.com/story/x-13618113")
+        XCTAssertTrue(out.contains { $0.hasSuffix("Before.") } && out.contains { $0.hasSuffix("After.") })
+        XCTAssertFalse(out.contains { $0.contains("Musk pledges") })
+        XCTAssertTrue(out.contains { $0.contains("in a sentence") })
+    }
+
+    func testSkyTrailingFooterTruncated() {
+        let page = "<html><body><article><p>\(para) Body.</p><h2>More from Sky News</h2><p>Some teaser headline that is long enough to keep.</p></article></body></html>"
+        XCTAssertEqual(texts(page, "https://news.sky.com/story/1").last?.hasSuffix("Body."), true)
+    }
+
+    func testCSSQuizRemovedSinglePollKept() {
+        func radios(_ name: String) -> String { "<input type=\"radio\" name=\"\(name)\"><label>A</label><input type=radio name=\(name)>" }
+        let quiz = "<html><body><article><p>\(para) Real.</p><div class=\"vq\">\(radios("q1"))\(radios("q2"))\(radios("q3"))<section><p>\(para) Quiz explanation.</p></section></div></article></body></html>"
+        let out = texts(quiz, "https://www.howtogeek.com/x")
+        XCTAssertFalse(out.contains { $0.contains("Quiz explanation") })
+        XCTAssertTrue(out.contains { $0.contains("Real.") })
+        let poll = "<html><body><article><p>\(para) Real.</p><div class=\"poll\">\(radios("p1"))<p>\(para) Poll text.</p></div></article></body></html>"
+        XCTAssertTrue(texts(poll, "https://example.com/x").contains { $0.contains("Poll text") })
+    }
+
+    func testRegisterStoryArticleWithoutKicker() {
+        let page = "<html><body><article class='teaser'><p>Short teaser one about stuff that is fine.</p></article><article><p>Security</p><p>\(para) Story one.</p><p>\(para) Story two.</p></article></body></html>"
+        let out = texts(page, "https://www.theregister.com/2026/11/30/x/")
+        XCTAssertEqual(out.count, 2)
+        XCTAssertEqual(out.first?.hasSuffix("Story one."), true)
+    }
+
+    func testPromoTailsAndProfileSections() {
+        let google = "<html><body><article><p>\(para) Body.</p><p>Join 9to5Google Pro to get more stories and perks today.</p><p>\(para) promo tail.</p></article></body></html>"
+        XCTAssertEqual(texts(google, "https://9to5google.com/2026/x").count, 1)
+        let rebel = "<html><body><article><p>\(para) Body.</p><section class=\"posts-profile x\"><p>\(para) Author bio.</p></section></article></body></html>"
+        XCTAssertFalse(texts(rebel, "https://www.rebelnews.com/x").contains { $0.contains("Author bio") })
+        XCTAssertTrue(texts(rebel, "https://example.com/x").contains { $0.contains("Author bio") })
+    }
+
+    func testFallbackParsers() {
+        XCTAssertEqual(FetchFallbacks.skyTranslateURL("https://news.sky.com/story/x-1")?.absoluteString,
+                       "https://news-sky-com.translate.goog/story/x-1?_x_tr_sl=auto&_x_tr_tl=en&_x_tr_hl=en")
+        XCTAssertNil(FetchFallbacks.skyTranslateURL("https://example.com/a"))
+        XCTAssertEqual(FetchFallbacks.jinaURL("https://example.com/a")?.absoluteString, "https://r.jina.ai/http://example.com/a")
+        XCTAssertEqual(FetchFallbacks.jinaText("Title: x\nMarkdown Content:\n# Title\n![img](i.png)\nSee [the docs](https://d) here\n* **bold** text"),
+                       "Title\nSee the docs here\nbold text")
+        let long = Array(repeating: "word", count: 80).joined(separator: " ")
+        XCTAssertEqual(FetchFallbacks.smryText("event: s\ndata: {\"s\":1}\ndata: {\"article\":{\"textContent\":\"\(long)\"}}\n"), long)
+        XCTAssertNil(FetchFallbacks.smryText("data: {\"article\":{\"textContent\":\"short\"}}"))
+        let lookup = Data("{\"archived_snapshots\":{\"closest\":{\"available\":true,\"url\":\"http://web.archive.org/web/20250101000000/https://example.com/a\"}}}".utf8)
+        XCTAssertEqual(FetchFallbacks.waybackSnapshots(lookup).map(\.absoluteString),
+                       ["https://web.archive.org/web/20250101000000id_/https://example.com/a",
+                        "https://web.archive.org/web/20250101000000/https://example.com/a"])
+        XCTAssertTrue(FetchFallbacks.looksGated("<title>Just a moment</title> Performing security verification"))
+        XCTAssertFalse(FetchFallbacks.looksGated("<p>About Cloudflare.</p>"))
+    }
+
+    private func frame(_ id: String, _ body: [UInt8]) -> [UInt8] {
+        let n = body.count
+        return Array(id.utf8) + [UInt8(n >> 24 & 0xFF), UInt8(n >> 16 & 0xFF), UInt8(n >> 8 & 0xFF), UInt8(n & 0xFF), 0, 0] + body
+    }
+    private func tag(_ frames: [[UInt8]]) -> [UInt8] {
+        let body = frames.flatMap { $0 }
+        let n = body.count
+        return [0x49, 0x44, 0x33, 3, 0, 0, UInt8(n >> 21 & 0x7F), UInt8(n >> 14 & 0x7F), UInt8(n >> 7 & 0x7F), UInt8(n & 0x7F)] + body
+    }
+
+    func testID3ShowNotes() {
+        let notes = "Episode notes: we talk about screen readers and much more."
+        let t = tag([frame("TIT2", [3] + Array("Episode 12".utf8)),
+                     frame("TPE1", [1] + Array("Host Name".data(using: .utf16)!)),
+                     frame("COMM", [0] + Array("eng".utf8) + [0] + Array("short".utf8)),
+                     frame("COMM", [1] + Array("eng".utf8) + Array("".data(using: .utf16)!) + [0, 0] + Array(notes.data(using: .utf16)!)),
+                     frame("TXXX", [3] + Array("iTunNORM".utf8) + [0] + Array(String(repeating: "x", count: 200).utf8))])
+        XCTAssertEqual(ID3Notes.tagLength(Array(t.prefix(10))), t.count)
+        XCTAssertEqual(ID3Notes.parse(t), ID3Notes.Notes(title: "Episode 12", author: "Host Name", content: notes))
+        let html = ID3Notes.parse(tag([frame("TXXX", [3] + Array("Show Notes".utf8) + [0] + Array("<p>Notes with <a href='x'>a link</a>.</p>".utf8))]))
+        XCTAssertEqual(html.map(ID3Notes.blocks)?.first?.text, "Notes with a link.")
+        XCTAssertNil(ID3Notes.parse(tag([frame("TIT2", [3] + Array("t".utf8))])))
+        XCTAssertTrue(ID3Notes.isMP3("https://c.example/ep.mp3?x=1"))
+        XCTAssertFalse(ID3Notes.isMP3("https://c.example/ep.m4a"))
+    }
+}

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.25
+
+Full text catches up with desktop BlindRSS:
+
+- Site rules: Sky News drops its related-stories widgets (the trailing "More from Sky News" list and the one in the middle of a story); 9to5Mac, 9to5Google, 9to5Toys and The Post Millennial lose their trailing promotions; Rebel News drops the author profile box; The Register reads the story instead of its Most Popular rail; How-To Geek style quizzes are no longer read out as article text.
+- Blocked or unreadable pages: when a site refuses the app or answers with a bot check, full text now tries Sky's Google Translate route, the Jina and Smry readers, then the newest Wayback Machine copy, and never shows a bot-check page as the article.
+- Podcast episodes whose link is the MP3 itself now read the show notes or transcript from the file's ID3 tag, without downloading the audio.
+
 ## 0.1.24
 
 Report a problem from the app: Settings, About takes a title and a description, then Report an issue on GitHub opens GitHub's new issue page with both filled in and your BlindRSS version and device added. Sign in on GitHub and press Create.
