@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.26
+
+- Articles with an embedded video or audio clip no longer read the clip's web address in the middle of the text. WordPress sites such as Windows Latest put a bare link to the .mp4 file inside the video player as a fallback, and the feed text read it out as a line of its own. It is now skipped on every site.
+
 ## 0.1.25
 
 Full text catches up with desktop BlindRSS:
