@@ -101,6 +101,34 @@ enum AppleIntelligence {
         .joined(separator: "\n")
     }
 
+    /// A time window a library question scopes itself to ("a summary
+    /// of articles from the last hour"), pure and unit-tested: the
+    /// window's length in seconds and how to name it in the plain
+    /// answer when the window is empty. nil when the question names
+    /// no window.
+    static func recentWindow(for question: String, now: Date = Date()) -> (seconds: TimeInterval, label: String)? {
+        let text = question.lowercased()
+        func number(before unit: String) -> Int? {
+            guard let regex = try? NSRegularExpression(pattern: "(?:last|past)\\s+(\\d+)\\s*\(unit)"),
+                  let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+                  let range = Range(match.range(at: 1), in: text) else { return nil }
+            return Int(text[range])
+        }
+        if let hours = number(before: "hours?"), hours > 0 {
+            return (TimeInterval(hours) * 3600, hours == 1 ? "the last hour" : "the last \(hours) hours")
+        }
+        if let minutes = number(before: "minutes?"), minutes > 0 {
+            return (TimeInterval(minutes) * 60, minutes == 1 ? "the last minute" : "the last \(minutes) minutes")
+        }
+        if text.contains("last hour") || text.contains("past hour") {
+            return (3600, "the last hour")
+        }
+        if text.contains("today") {
+            return (now.timeIntervalSince(Calendar.current.startOfDay(for: now)), "today")
+        }
+        return nil
+    }
+
     /// How well an article title matches what visual intelligence saw
     /// (its labels, such as "dog" or "Golden Gate Bridge"): the number
     /// of label words found in the title. 0 means no match.
@@ -252,9 +280,18 @@ enum AppleIntelligence {
         #if canImport(FoundationModels)
         if #available(iOS 27, *) {
             let enabled = UserDefaults.standard.object(forKey: "appleIntelligence.privateCloud") as? Bool ?? true
+            let retryAfter = cloudRetryAfter
+            // The cloud model object is constructed only when every
+            // other condition already passes: on a build without the
+            // entitlement the object itself is a trap (see
+            // shouldAttemptPrivateCloud), so asking it whether it is
+            // available unconditionally — as this did — still touched
+            // the trap on every request.
+            let modelAvailable = hasPrivateCloudEntitlement && enabled && Date() >= retryAfter
+                ? PrivateCloudComputeLanguageModel().isAvailable : false
             return shouldAttemptPrivateCloud(entitled: hasPrivateCloudEntitlement, enabled: enabled,
-                                             retryAfter: cloudRetryAfter, now: Date(),
-                                             modelAvailable: PrivateCloudComputeLanguageModel().isAvailable)
+                                             retryAfter: retryAfter, now: Date(),
+                                             modelAvailable: modelAvailable)
         }
         #endif
         return false
@@ -415,10 +452,26 @@ enum AppleIntelligence {
     static func askLibrary(_ question: String) async throws -> String {
         #if canImport(FoundationModels)
         if #available(iOS 27, *) {
-            let state = status
-            guard state.isAvailable else { throw AppleIntelligenceError(message: state.message) }
             let asked = question.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !asked.isEmpty else { throw AppleIntelligenceError(message: "Type a question first.") }
+            // A time-scoped question ("a summary of articles from the
+            // last hour") cannot go to the search tool: the tool
+            // matches on content, not dates, so it returns nothing
+            // useful for a window — or a result set whose transcript
+            // overflows the on-device context — and the session errors
+            // out instead of answering. Answer from the window's
+            // articles directly, through the same bounded, chunked
+            // path a briefing takes; an empty window is a plain
+            // answer, not a failure, and needs no model at all.
+            if let window = recentWindow(for: asked) {
+                let since = Date().addingTimeInterval(-window.seconds)
+                let items = await MainActor.run { recentItems(since: since) }
+                guard !items.isEmpty else { return "No articles arrived \(window.label)." }
+                guard status.isAvailable else { throw AppleIntelligenceError(message: status.message) }
+                return try await run(.question(asked), text: briefingText(for: items))
+            }
+            let state = status
+            guard state.isAvailable else { throw AppleIntelligenceError(message: state.message) }
             let instructions = "You answer questions about the user's saved news, blog, and podcast articles. "
                 + "Always search the articles with the search tool first, then answer only from what it finds, "
                 + "naming the articles and feeds you used. If nothing relevant turns up, say so in one sentence. "
@@ -430,9 +483,20 @@ enum AppleIntelligence {
                     // tool's complete default.
                     let tool = SpotlightSearchTool(configuration: .init(guide: cloud ? nil : SpotlightSearchTool.Guide.focused()))
                     let session = makeSession(cloud: cloud, tools: [tool], instructions: instructions)
-                    let answer = cleanOutput(try await session.respond(to: asked).content)
-                    guard !answer.isEmpty else { throw AppleIntelligenceError(message: "Apple Intelligence returned an empty answer.") }
-                    return answer
+                    do {
+                        let answer = cleanOutput(try await session.respond(to: asked).content)
+                        guard !answer.isEmpty else { throw AppleIntelligenceError(message: "Apple Intelligence returned an empty answer.") }
+                        return answer
+                    } catch {
+                        // A broad question can overflow the on-device
+                        // context with tool results. Answer it from a
+                        // bounded digest of the newest articles
+                        // instead of failing.
+                        guard isContextOverflow(error) else { throw error }
+                        let items = await MainActor.run { recentItems(since: .distantPast) }
+                        guard !items.isEmpty else { throw error }
+                        return try await run(.question(asked), text: briefingText(for: items))
+                    }
                 }
             } catch let error as AppleIntelligenceError {
                 throw error
