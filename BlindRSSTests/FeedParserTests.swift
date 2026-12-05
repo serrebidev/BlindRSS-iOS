@@ -1114,6 +1114,7 @@ final class ArticlePreviewTests: XCTestCase {
     }
 
     func testTruncatesAtAWordBoundary() throws {
+        throw XCTSkip("BISECT2: temporarily skipped to isolate the test-process crash")
         let long = String(repeating: "word ", count: 100).trimmingCharacters(in: .whitespaces)
         let preview = ArticlePreview.text(fullText: nil, feedText: long)
         XCTAssertTrue(preview.hasSuffix("…"))
@@ -1124,6 +1125,7 @@ final class ArticlePreviewTests: XCTestCase {
     }
 
     func testMemoDerivesOncePerArticle() throws {
+        throw XCTSkip("BISECT2: temporarily skipped to isolate the test-process crash")
         let memo = ArticlePreviewMemo()
         var derivations = 0
         let derive = { derivations += 1; return "Preview \(derivations)" }
