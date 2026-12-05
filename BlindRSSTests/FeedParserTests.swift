@@ -1385,3 +1385,196 @@ final class FullTextCacheTests: XCTestCase {
         XCTAssertNil(cache.blocks(for: "feed:2"))
     }
 }
+
+/// Full-text recovery improvements: the failure classes behind "full
+/// text isn't working on many sites" — publishers who keep the article
+/// in JSON-LD while the visible page is a shell, bodies written without
+/// <p> markup, table layouts, consent walls, and the sites the generic
+/// scorer gets wrong, which fivefilters rules name directly.
+final class FullTextImprovementTests: XCTestCase {
+    private func extractedText(_ html: String, _ url: String = "") -> String {
+        HTMLText.articleBlocks(fromPage: html, url: url).map(\.text).joined(separator: "\n")
+    }
+
+    private func withRules(_ text: String, _ body: () -> Void) {
+        FTRRuleStore.testText = text
+        defer { FTRRuleStore.testText = nil }
+        body()
+    }
+
+    func testJSONLDArticleBodyBeatsVisibleTeaser() {
+        let body = "Embedded paragraph one marker, the full wire story about the ferry decision, with the council vote, the funding split, and the harbour authority response all spelled out in detail.\n\n"
+            + "Embedded paragraph two marker, continuing with the reaction from the crews, the buyers at the morning market, and the provincial minister responsible for the file.\n\n"
+            + "Embedded paragraph three marker, closing with the construction timeline, the detour plan for the winter schedule, and the date of the next public meeting."
+        // JSON strings escape newlines; the page carries backslash-n.
+        let jsonBody = body.replacingOccurrences(of: "\n", with: "\\n")
+        let html = """
+        <html><head><script type="application/ld+json">{"@context":"https://schema.org","@type":"NewsArticle","headline":"Ferry decision","articleBody":"\(jsonBody)"}</script></head>
+        <body><div class="shell"><p>Teaser marker only, a short preview of the story that the site shows before its scripts run and the rest of the page loads.</p></div></body></html>
+        """
+        let text = extractedText(html)
+        XCTAssertTrue(text.contains("Embedded paragraph one marker"), "JSON-LD articleBody was not used")
+        XCTAssertTrue(text.contains("Embedded paragraph three marker"))
+    }
+
+    func testJSONLDArticleBodyWithMarkupExtractsParagraphs() {
+        let html = """
+        <html><head><script type="application/ld+json">{"@type":"Article","articleBody":"<p>Markup paragraph one marker, the opening of the embedded story, long enough to count as real article text on its own.</p><p>Markup paragraph two marker, the rest of the embedded story, with the quotes and the figures the desk published.</p>"}</script></head>
+        <body><div class="shell"><p>Shell marker text that is all the visible page offers, a brief stand-in while the application loads its content.</p></div></body></html>
+        """
+        let text = extractedText(html)
+        XCTAssertTrue(text.contains("Markup paragraph one marker"))
+        XCTAssertTrue(text.contains("Markup paragraph two marker"))
+        XCTAssertFalse(text.contains("<p>"), "markup was read out as text")
+    }
+
+    func testParagraphLessDivBodyExtracts() {
+        let html = """
+        <html><body>
+        <div class="sidebar"><p>Most read marker headline about a celebrity story that readers clicked on yesterday morning.</p><p>Most read marker headline about a storm that knocked out power to homes across the valley.</p><p>Most read marker headline about a hockey trade that surprised the fans at the arena.</p></div>
+        <div class="story-text">Bare div paragraph one marker, the council story written without any paragraph markup at all, just text and line breaks between the chunks of the report.<br><br>Bare div paragraph two marker, with the reaction from the harbour authority and the fishers who tie up along the quay each morning.<br><br>Bare div paragraph three marker, ending with the timeline for the work, the cost to the city, and the date the ferries change their route.</div>
+        </body></html>
+        """
+        let text = extractedText(html)
+        XCTAssertTrue(text.contains("Bare div paragraph one marker"), "paragraph-less body was not recovered")
+        XCTAssertTrue(text.contains("Bare div paragraph three marker"))
+        XCTAssertFalse(text.contains("Most read marker"), "sidebar headlines beat the story")
+    }
+
+    func testTableLayoutBodyExtracts() {
+        let html = """
+        <html><body><table><tr>
+        <td class="navcell"><a href="/a">Section home link label</a><br><a href="/b">Another section link</a><br><a href="/c">Yet another section link</a></td>
+        <td class="contentcell">Table body paragraph one marker, a full story laid out in a table cell the way sites were built years ago, with no paragraph tags anywhere in the cell. Table body paragraph two marker, continuing the same story with the background, the quotes from the officials involved, and the numbers from the report. Table body paragraph three marker, finishing with what happens next and when the decision takes effect for everyone.</td>
+        </tr></table></body></html>
+        """
+        let text = extractedText(html)
+        XCTAssertTrue(text.contains("Table body paragraph one marker"), "table-cell body was not recovered")
+        XCTAssertTrue(text.contains("Table body paragraph three marker"))
+        XCTAssertFalse(text.contains("Section home link label"))
+    }
+
+    func testConsentWallDoesNotBeatArticle() {
+        let legal = String(repeating: "We and our partners store and access information on your device, such as cookies, and process personal data for advertising and content measurement purposes. ", count: 3)
+        let html = """
+        <html><body>
+        <div class="onetrust-consent-sdk"><p>\(legal)</p><p>\(legal)</p></div>
+        <div class="article-body"><p>Consent story paragraph one marker, the actual article about the transit plan, with the routes, the fares, and the start date for the new service.</p><p>Consent story paragraph two marker, with the reaction from riders, the union, and the mayor, and the cost of the first phase of the work.</p></div>
+        </body></html>
+        """
+        let text = extractedText(html)
+        XCTAssertTrue(text.contains("Consent story paragraph one marker"))
+        XCTAssertFalse(text.contains("store and access information"), "consent wall text was read as the article")
+    }
+
+    func testFTRBodyRuleNamesTheStoryContainer() {
+        let rules = """
+        # host: example-news.test
+        body: //div[@id='story-body']
+        strip: //div[@class='sign-in-gate']
+        strip_id_or_class: newsletter-box
+        """
+        withRules(rules) {
+            let comment = String(repeating: "A reader comment paragraph, long and opinionated, with commas, history, and strong feelings about the harbour. ", count: 2)
+            let html = """
+            <html><body>
+            <div class="comments"><p>\(comment)</p><p>\(comment)</p></div>
+            <div id="story-body"><p>Ruled story paragraph one marker, the report the rule names directly, with the decision, the vote count, and the reaction in the chamber.</p><div class="sign-in-gate"><p>Gate marker text asking readers to sign in to keep reading this story for free.</p></div><div class="newsletter-box"><p>Newsletter marker text asking for an email address in exchange for a daily briefing.</p></div><p>Ruled story paragraph two marker, the rest of the report, with the timeline and the next steps the council announced.</p></div>
+            </body></html>
+            """
+            let text = extractedText(html, "https://example-news.test/story")
+            XCTAssertTrue(text.contains("Ruled story paragraph one marker"), "body rule did not select the story")
+            XCTAssertTrue(text.contains("Ruled story paragraph two marker"))
+            XCTAssertFalse(text.contains("reader comment paragraph"), "the longer comments beat the body rule")
+            XCTAssertFalse(text.contains("Gate marker"), "strip rule was not applied")
+            XCTAssertFalse(text.contains("Newsletter marker"), "strip_id_or_class was not applied")
+        }
+    }
+
+    func testFTRClassTokenPredicateDoesNotMatchLongerClass() {
+        let rules = """
+        # host: tokens.test
+        body: //div[contains(concat(' ',normalize-space(@class),' '),' story-body ')]
+        """
+        withRules(rules) {
+            let other = String(repeating: "A different container of text that shares a class prefix, with plenty of words, commas, and detail to compete. ", count: 3)
+            let html = """
+            <html><body>
+            <div class="story-body-extra"><p>\(other)</p></div>
+            <div class="wrap story-body main"><p>Token story marker paragraph, the container whose class carries the exact token the rule names, with the report itself inside.</p><p>Token story marker paragraph two, the remainder of the report, with the figures and the closing quote from the chief.</p></div>
+            </body></html>
+            """
+            let text = extractedText(html, "https://tokens.test/story")
+            XCTAssertTrue(text.contains("Token story marker paragraph"), "class-token rule did not match")
+            XCTAssertFalse(text.contains("different container of text"), "token matched a longer class name")
+        }
+    }
+
+    func testFTRPositionalAndUnionPatterns() {
+        let rules = """
+        # host: multi.test
+        body: (//div[@class='article-part'])[1] | //div[@id='article-tail']
+        """
+        withRules(rules) {
+            let filler = String(repeating: "Second part filler text that the positional rule must skip, however long and detailed it gets here. ", count: 4)
+            let html = """
+            <html><body>
+            <main><div class="article-part"><p>First part marker paragraph, the opening of the story the positional rule selects, with its own complete account of the announcement.</p></div>
+            <div id="article-tail"><p>Tail marker paragraph, the closing section the union adds, with the final details of the story and the sign-off from the desk.</p></div></main>
+            <div class="rail"><div class="article-part"><p>\(filler)</p></div></div>
+            </body></html>
+            """
+            let text = extractedText(html, "https://multi.test/story")
+            XCTAssertTrue(text.contains("First part marker paragraph"))
+            XCTAssertTrue(text.contains("Tail marker paragraph"), "union alternative did not match")
+            XCTAssertFalse(text.contains("Second part filler"), "positional [1] was not honoured")
+        }
+    }
+
+    func testSingleAndNextPageLinksFromRules() {
+        let rules = """
+        # host: paged.test
+        single_page_link: //a[contains(@href, '?view=print')]
+        next_page_link: //a[@rel='next']
+        """
+        withRules(rules) {
+            let html = "<html><body><p>Story</p><a href=\"/story?view=print\">Print version</a><a rel=\"next\" href=\"/story/2\">Next</a></body></html>"
+            XCTAssertEqual(HTMLText.singlePageURL(fromPage: html, pageURL: "https://paged.test/story")?.absoluteString,
+                           "https://paged.test/story?view=print")
+            XCTAssertEqual(HTMLText.nextPageURL(fromPage: html, pageURL: "https://paged.test/story")?.absoluteString,
+                           "https://paged.test/story/2")
+        }
+    }
+
+    func testAMPLinkIsFound() {
+        let html = "<html><head><link rel=\"amphtml\" href=\"https://amp.test/story/amp\"></head><body><p>Shell.</p></body></html>"
+        XCTAssertEqual(HTMLText.ampURL(fromPage: html, base: "https://amp.test/story")?.absoluteString,
+                       "https://amp.test/story/amp")
+        XCTAssertNil(HTMLText.ampURL(fromPage: "<html><body><p>Plain.</p></body></html>", base: "https://amp.test/story"))
+    }
+
+    func testBundledRulesParseAndCompile() {
+        let rules = FTRRuleParser.parse(SiteRulesData.bundledText)
+        XCTAssertGreaterThanOrEqual(rules.count, 30)
+        XCTAssertFalse(rules["theguardian.com"]?.body.isEmpty ?? true)
+        XCTAssertFalse(rules["bbc.co.uk"]?.body.isEmpty ?? true)
+        var total = 0, compiled = 0
+        for (host, rule) in rules {
+            // Body rules are the load-bearing ones: every one must
+            // compile, or that host silently loses its named container.
+            for pattern in rule.body {
+                XCTAssertFalse(FTREngine.compile(pattern).isEmpty,
+                               "\(host): body pattern outside the supported subset: \(pattern)")
+            }
+            // Strip and link patterns are best-effort (a few upstream
+            // rules use axis steps the subset leaves out); nearly all
+            // must compile.
+            for pattern in rule.body + rule.strip + rule.singlePageLink + rule.nextPageLink {
+                total += 1
+                if !FTREngine.compile(pattern).isEmpty { compiled += 1 }
+            }
+        }
+        XCTAssertGreaterThanOrEqual(Double(compiled) / Double(total), 0.9,
+                                    "only \(compiled)/\(total) bundled patterns compile")
+    }
+}
