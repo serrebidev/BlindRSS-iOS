@@ -1006,8 +1006,7 @@ final class AppleIntelligenceTests: XCTestCase {
         XCTAssertEqual(lines[1], "Feed: Title 2. xxxxxxxxxx")
     }
 
-    func testRecentWindowDetectsSpokenWindows() throws {
-        throw XCTSkip("BISECT: temporarily skipped to isolate the test-process crash in the gate runs on this branch")
+    func testRecentWindowDetectsSpokenWindows() {
         let lastHour = AppleIntelligence.recentWindow(for: "Give me a summary of articles from the last hour")
         XCTAssertEqual(lastHour?.seconds, 3600)
         XCTAssertEqual(lastHour?.label, "the last hour")
@@ -1021,8 +1020,7 @@ final class AppleIntelligenceTests: XCTestCase {
         XCTAssertNil(AppleIntelligence.recentWindow(for: "What did my feeds say about the election this week?"))
     }
 
-    func testRecentWindowTodayRunsFromStartOfDay() throws {
-        throw XCTSkip("BISECT: temporarily skipped to isolate the test-process crash in the gate runs on this branch")
+    func testRecentWindowTodayRunsFromStartOfDay() {
         var components = DateComponents()
         components.year = 2026; components.month = 12; components.day = 5; components.hour = 12
         let noon = Calendar.current.date(from: components)!
@@ -1036,7 +1034,6 @@ final class AppleIntelligenceTests: XCTestCase {
     /// here, where the simulator has none. (The test library starts
     /// empty, so its last hour holds nothing.)
     func testLastHourQuestionWithEmptyWindowAnswersPlainly() async throws {
-        throw XCTSkip("BISECT: temporarily skipped to isolate the test-process crash in the gate runs on this branch")
         let answer = try await AppleIntelligence.askLibrary("Give me a summary of articles from the last hour")
         XCTAssertEqual(answer, "No articles arrived in the last hour.")
     }
