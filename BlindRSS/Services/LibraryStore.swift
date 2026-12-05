@@ -51,6 +51,21 @@ final class LibraryStore {
             throw LibraryError.invalidURL
         }
         let parsed = try await fetchFeed(at: url)
+        // Already subscribed (locally, or on the hosted account this
+        // URL syncs from): return the existing feed instead of
+        // inserting a second row with the same unique id, which
+        // made re-subscribing a feed fail. Desktop treats a
+        // duplicate subscribe as success with the existing feed.
+        let key = url.absoluteString
+        if let existing = (try? context.fetch(FetchDescriptor<Feed>(
+            predicate: #Predicate { $0.id == key || $0.url == key })))?.first {
+            if !existing.isHosted {
+                merge(entries: parsed.entries, into: existing, in: context)
+                try context.save()
+            }
+            Announcer.announce("Already subscribed to \(existing.title).")
+            return existing
+        }
         let feed = Feed(id: url.absoluteString, url: url.absoluteString,
                         title: parsed.title, category: category, language: parsed.language)
         feed.feedDescription = parsed.feedDescription
