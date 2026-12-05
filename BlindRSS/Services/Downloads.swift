@@ -103,6 +103,7 @@ enum FullTextService {
     /// prefetching leaves it off and never downloads video.
     static func fetchFullText(articleID: String, url: String, feedText: String,
                               transcribeVideo: Bool = false) async throws -> FullText {
+        FTRRuleStore.refreshIfStale()
         // A direct MP3 has no page to scrape, but its ID3 tag often carries
         // the complete show notes (desktop embedded_id3_metadata).
         if ID3Notes.isMP3(url), let mediaURL = URL(string: url) {
@@ -124,10 +125,46 @@ enum FullTextService {
         if textLength(best) < 1000 {
             if let pageURL = URL(string: url), pageURL.scheme?.hasPrefix("http") == true {
                 do {
-                    let html = try await fetchPage(pageURL)
+                    var html = try await fetchPage(pageURL)
                     if FetchFallbacks.looksGated(html) { throw Failure.noArticle }
+                    var currentURL = url
+                    // A fivefilters single_page_link names the whole
+                    // article on one page (a print or view-all version);
+                    // when a rule names one, extract that page instead.
+                    if let single = HTMLText.singlePageURL(fromPage: html, pageURL: url),
+                       let singleHTML = try? await fetchPage(single), !FetchFallbacks.looksGated(singleHTML) {
+                        html = singleHTML
+                        currentURL = single.absoluteString
+                    }
                     page = html
-                    let direct = HTMLText.articleBlocks(fromPage: html, url: url)
+                    var direct = HTMLText.articleBlocks(fromPage: html, url: url)
+                    // The AMP version is the same story in far simpler
+                    // markup; it rescues pages whose article only
+                    // exists after scripts run.
+                    if textLength(direct) < 200, let amp = HTMLText.ampURL(fromPage: html, base: currentURL),
+                       let ampHTML = try? await fetchPage(amp), !FetchFallbacks.looksGated(ampHTML) {
+                        let ampBlocks = HTMLText.articleBlocks(fromPage: ampHTML, url: url)
+                        if textLength(ampBlocks) > textLength(direct) { direct = ampBlocks }
+                    }
+                    // A fivefilters next_page_link continues a split
+                    // article; append up to three continuation pages,
+                    // skipping anything already read.
+                    if textLength(direct) >= 200 {
+                        var seen = Set(direct.map(\.text))
+                        var currentHTML = html
+                        for _ in 0..<3 {
+                            guard let next = HTMLText.nextPageURL(fromPage: currentHTML, pageURL: currentURL),
+                                  let nextHTML = try? await fetchPage(next),
+                                  !FetchFallbacks.looksGated(nextHTML) else { break }
+                            let fresh = HTMLText.articleBlocks(fromPage: nextHTML, url: url)
+                                .filter { !seen.contains($0.text) }
+                            if fresh.isEmpty { break }
+                            fresh.forEach { seen.insert($0.text) }
+                            direct += fresh
+                            currentHTML = nextHTML
+                            currentURL = next.absoluteString
+                        }
+                    }
                     if textLength(direct) > textLength(best) { best = direct }
                 } catch { directError = error }
                 // Blocked or unreadable: the desktop fallback chain.
