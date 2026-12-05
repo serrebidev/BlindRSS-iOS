@@ -140,6 +140,24 @@ final class PodcastServiceTests: XCTestCase {
 }
 
 final class HostedSyncTests: XCTestCase {
+    @MainActor
+    func testResubscribeMovesExistingFeedToPodcasts() async throws {
+        let container = try ModelContainer(for: Feed.self, Article.self, Chapter.self,
+                                           configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let context = container.mainContext
+        let url = "https://anchor.fm/s/11ae68f00/podcast/rss"
+        let feed = Feed(id: url, url: url, title: "Good Vibes", category: "Old")
+        context.insert(feed)
+        try context.save()
+
+        let result = try await LibraryStore().addFeed(urlString: url, category: "Podcasts", in: context)
+        XCTAssertEqual(result.id, feed.id)
+        XCTAssertEqual(result.category, "Podcasts")
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Feed>()), 1)
+        _ = try await LibraryStore().addFeed(urlString: url, in: context)
+        XCTAssertEqual(feed.category, "Podcasts")
+    }
+
     func testNormalizedBaseURLAddsScheme() {
         XCTAssertEqual(HostedSync.normalizedBaseURL("rss.example.com"), "https://rss.example.com")
         XCTAssertEqual(HostedSync.normalizedBaseURL("https://rss.example.com/"), "https://rss.example.com")

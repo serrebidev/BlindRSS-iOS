@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.27
+
+- Add Feed moves existing subscriptions such as Good Vibes into the named category while keeping their episode history. Miniflux sync also applies category changes made on another device.
+
 ## 0.1.26
 
 - Articles with an embedded video or audio clip no longer read the clip's web address in the middle of the text. WordPress sites such as Windows Latest put a bare link to the .mp4 file inside the video player as a fallback, and the feed text read it out as a line of its own. It is now skipped on every site.

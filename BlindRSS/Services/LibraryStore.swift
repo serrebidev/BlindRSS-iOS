@@ -50,29 +50,39 @@ final class LibraryStore {
               url.scheme == "http" || url.scheme == "https" else {
             throw LibraryError.invalidURL
         }
-        let parsed = try await fetchFeed(at: url)
-        // Already subscribed (locally, or on the hosted account this
-        // URL syncs from): return the existing feed instead of
-        // inserting a second row with the same unique id, which
-        // made re-subscribing a feed fail. Desktop treats a
-        // duplicate subscribe as success with the existing feed.
         let key = url.absoluteString
-        if let existing = (try? context.fetch(FetchDescriptor<Feed>(
-            predicate: #Predicate { $0.id == key || $0.url == key })))?.first {
-            if !existing.isHosted {
-                merge(entries: parsed.entries, into: existing, in: context)
-                try context.save()
-            }
-            Announcer.announce("Already subscribed to \(existing.title).")
-            return existing
+        let lookup = FetchDescriptor<Feed>(predicate: #Predicate { $0.id == key || $0.url == key })
+        let selected = category.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let existing = try context.fetch(lookup).first {
+            return try await reuseSubscription(existing, category: selected, in: context)
+        }
+        let parsed = try await fetchFeed(at: url)
+        if let existing = try context.fetch(lookup).first {
+            return try await reuseSubscription(existing, category: selected, in: context)
         }
         let feed = Feed(id: url.absoluteString, url: url.absoluteString,
-                        title: parsed.title, category: category, language: parsed.language)
+                        title: parsed.title, category: selected.isEmpty ? Category.uncategorized : selected,
+                        language: parsed.language)
         feed.feedDescription = parsed.feedDescription
         context.insert(feed)
         merge(entries: parsed.entries, into: feed, in: context)
         try context.save()
         Announcer.announce("Subscribed to \(feed.title). \(parsed.entries.count) articles.")
+        return feed
+    }
+
+    private func reuseSubscription(_ feed: Feed, category: String, in context: ModelContext) async throws -> Feed {
+        if !category.isEmpty, category != Category.uncategorized, feed.category != category {
+            if feed.id.hasPrefix("miniflux:"), let config = HostedConfig.load(), config.kind == .miniflux {
+                feed.category = try await HostedSync().moveMinifluxFeed(feed, to: category, config: config)
+            } else {
+                feed.category = category
+            }
+            try context.save()
+            Announcer.announce("Moved \(feed.title) to \(feed.category).")
+        } else {
+            Announcer.announce("Already subscribed to \(feed.title).")
+        }
         return feed
     }
 

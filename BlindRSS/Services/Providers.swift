@@ -85,7 +85,7 @@ final class HostedSync {
     // MARK: Miniflux (https://miniflux.app/docs/api.html)
 
     private struct MFFeed: Decodable, Sendable { let id: Int; let title: String; let site_url: String?; let feed_url: String; let category: MFCat? }
-    private struct MFCat: Decodable, Sendable { let title: String }
+    private struct MFCat: Decodable, Sendable { let id: Int; let title: String }
     private struct MFEntries: Decodable, Sendable { let entries: [MFEntry] }
     private struct MFEntry: Decodable, Sendable {
         let id: Int; let feed_id: Int; let title: String; let url: String; let content: String?
@@ -93,6 +93,21 @@ final class HostedSync {
         let starred: Bool; let enclosures: [MFEnclosure]?
     }
     private struct MFEnclosure: Decodable, Sendable { let url: String; let mime_type: String? }
+
+    func moveMinifluxFeed(_ feed: Feed, to title: String, config: HostedConfig) async throws -> String {
+        guard let id = Int(feed.id.dropFirst("miniflux:".count)) else { throw LibraryError.invalidURL }
+        let categories = try await request(config: config, path: "/v1/categories", decode: [MFCat].self)
+        let category: MFCat
+        if let existing = categories.first(where: { $0.title.caseInsensitiveCompare(title) == .orderedSame }) {
+            category = existing
+        } else {
+            category = try await request(config: config, path: "/v1/categories", decode: MFCat.self,
+                                         method: "POST", body: ["title": title])
+        }
+        let updated = try await request(config: config, path: "/v1/feeds/\(id)", decode: MFFeed.self,
+                                        method: "PUT", body: ["category_id": category.id])
+        return updated.category?.title ?? category.title
+    }
 
     /// Miniflux sync. The old version fetched entries feed by feed: with
     /// 698 feeds that is 698 sequential requests and it looks frozen.
@@ -105,9 +120,12 @@ final class HostedSync {
         var feedsByID = fetchAllFeedsByID(in: context)
         for mfeed in feeds {
             let feedID = "miniflux:\(mfeed.id)"
-            if feedsByID[feedID] == nil {
+            let category = mfeed.category?.title ?? Category.uncategorized
+            if let existing = feedsByID[feedID] {
+                if existing.category != category { existing.category = category }
+            } else {
                 let feed = Feed(id: feedID, url: mfeed.feed_url, title: mfeed.title,
-                                category: mfeed.category?.title ?? Category.uncategorized)
+                                category: category)
                 context.insert(feed)
                 feedsByID[feedID] = feed
             }
@@ -242,11 +260,17 @@ final class HostedSync {
         return base
     }
 
-    private func request<T: Decodable & Sendable>(config: HostedConfig, path: String, decode: T.Type) async throws -> T {
+    private func request<T: Decodable & Sendable>(config: HostedConfig, path: String, decode: T.Type,
+                                                 method: String = "GET", body: [String: Any]? = nil) async throws -> T {
         let base = Self.normalizedBaseURL(config.baseURL)
         guard let url = URL(string: base + path), url.scheme != nil else { throw LibraryError.invalidURL }
         var request = URLRequest(url: url)
         request.timeoutInterval = 30
+        request.httpMethod = method
+        if let body {
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
         if config.kind == .miniflux {
             request.setValue(config.token, forHTTPHeaderField: "X-Auth-Token")
         } else {
