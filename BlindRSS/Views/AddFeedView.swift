@@ -117,6 +117,7 @@ struct SettingsView: View {
     @AppStorage("deleteCategory") private var deleteCategory = ""
     @AppStorage("confirmDeleteArticles") private var confirmDeleteArticles = true
     @AppStorage("searchScope") private var searchScope = "titlesText"
+    @AppStorage("articlePreviews") private var articlePreviews = true
     @AppStorage("skipSponsorSegments") private var skipSponsorSegments = true
     @AppStorage("reader.bullets") private var readerBullets = false
     @AppStorage("reader.quotes") private var readerQuotes = false
@@ -232,6 +233,8 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Toggle("Article previews in the list", isOn: $articlePreviews)
+                        .accessibilityHint("Shows the start of each article's text under its title in the article list, and reads it after the article's info, so you can tell what an article is about without opening it.")
                     Toggle("Bullet markers on lists", isOn: $readerBullets)
                         .accessibilityHint("Reads list items with a bullet marker in the reader.")
                     Toggle("Announce quotes", isOn: $readerQuotes)

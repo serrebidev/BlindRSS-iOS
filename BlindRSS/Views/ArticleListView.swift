@@ -342,6 +342,52 @@ struct AppleIntelligenceSheet: View {
     }
 }
 
+/// A list row's preview of its article (Settings, Reading: "Article
+/// previews in the list"): the start of the best text the app already
+/// has, so the article's subject is clear without opening it.
+enum ArticlePreview {
+    /// Characters kept: about three lines of list text.
+    static let maxCharacters = 280
+
+    /// The preview from the texts the app has for an article: the
+    /// recovered full text when the cache holds it, else the feed's
+    /// own text. Pure and unit-tested — the HTML stripping is the
+    /// caller's, done once (see `ArticlePreviewMemo`); this only
+    /// flattens and truncates, at a word boundary.
+    static func text(fullText: String?, feedText: String) -> String {
+        let source = (fullText.flatMap { $0.isEmpty ? nil : $0 } ?? feedText)
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespaces)
+        guard source.count > maxCharacters else { return source }
+        var cut = String(source.prefix(maxCharacters))
+        if let lastSpace = cut.lastIndex(of: " ") { cut = String(cut[..<lastSpace]) }
+        return cut.trimmingCharacters(in: .whitespaces) + "…"
+    }
+}
+
+/// Row previews, derived at most once per article. Rows render often
+/// and the derivation faults in the article's text and strips its
+/// HTML — the cost that made the list lag before 0.1.29 — so the
+/// first derivation is kept and every later render reads the kept
+/// text. Nothing here fetches: a preview only uses text the app
+/// already has.
+final class ArticlePreviewMemo {
+    static let shared = ArticlePreviewMemo()
+
+    private var previews: [String: String] = [:]
+    private var order: [String] = []
+    private let limit = 200
+
+    func preview(for articleID: String, derive: () -> String) -> String {
+        if let kept = previews[articleID] { return kept }
+        let text = derive()
+        previews[articleID] = text
+        order.append(articleID)
+        while order.count > limit { previews.removeValue(forKey: order.removeFirst()) }
+        return text
+    }
+}
+
 /// One article row. Touch swipes and VoiceOver actions are kept in sync here:
 /// adding an action means adding it in both places.
 private struct ArticleRow: View {
@@ -354,6 +400,11 @@ private struct ArticleRow: View {
     @State private var confirmingDelete = false
     @AccessibilityFocusState private var voFocused: Bool
     @AppStorage("confirmDeleteArticles") private var confirmDelete = true
+    @AppStorage("articlePreviews") private var showPreviews = true
+    /// The row's preview of the article, derived once when the row
+    /// appears (see the onAppear below); empty until then, and while
+    /// previews are turned off in Settings.
+    @State private var preview = ""
 
     /// The article's recovered full text, once the shared cache has it.
     private var spokenFullText: String? { FullTextCache.shared.spokenText(for: article.id) }
@@ -392,6 +443,12 @@ private struct ArticleRow: View {
                         Image(systemName: "play.circle").foregroundStyle(.secondary).accessibilityHidden(true)
                     }
                 }
+                if showPreviews, !preview.isEmpty {
+                    Text(preview)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                }
             }
             Spacer(minLength: 0)
         }
@@ -417,10 +474,40 @@ private struct ArticleRow: View {
             // there is nothing to prefetch, so skip the strip entirely;
             // every visible row paying it again on the way back from the
             // reader was a felt lag on the Back button.
-            if !article.hasMedia, FullTextCache.shared.blocks(for: article.id) == nil {
-                let content = HTMLText.plainText(from: article.content)
-                let feedText = content.isEmpty ? HTMLText.plainText(from: article.summary) : content
-                FullTextCache.shared.prefetch(articleID: article.id, url: article.url, feedText: feedText)
+            // The row's preview shares this one strip (see
+            // ArticlePreviewMemo): when the cache holds the article,
+            // the preview comes from the cached text and nothing is
+            // stripped at all.
+            if FullTextCache.shared.blocks(for: article.id) == nil {
+                // With previews off, media rows pay no strip at all,
+                // exactly as before previews existed.
+                let wantsPreview = showPreviews && preview.isEmpty
+                if wantsPreview || !article.hasMedia {
+                    let content = HTMLText.plainText(from: article.content)
+                    let feedText = content.isEmpty ? HTMLText.plainText(from: article.summary) : content
+                    if wantsPreview {
+                        preview = ArticlePreviewMemo.shared.preview(for: article.id) {
+                            ArticlePreview.text(fullText: nil, feedText: feedText)
+                        }
+                    }
+                    if !article.hasMedia {
+                        FullTextCache.shared.prefetch(articleID: article.id, url: article.url, feedText: feedText)
+                    }
+                }
+            } else if showPreviews, preview.isEmpty {
+                preview = ArticlePreviewMemo.shared.preview(for: article.id) {
+                    ArticlePreview.text(fullText: FullTextCache.shared.spokenText(for: article.id), feedText: "")
+                }
+            }
+        }
+        .onChange(of: showPreviews) { _, on in
+            // Turned on while the list is already on screen: a row that
+            // already appeared takes its preview from the cache when
+            // it has the article, without faulting the text in again.
+            guard on, preview.isEmpty,
+                  let fullText = FullTextCache.shared.spokenText(for: article.id) else { return }
+            preview = ArticlePreviewMemo.shared.preview(for: article.id) {
+                ArticlePreview.text(fullText: fullText, feedText: "")
             }
         }
         .onChange(of: spokenFullText) { _, newText in
@@ -530,9 +617,17 @@ private struct ArticleRow: View {
         parts.append(article.isRead ? "read" : "unread")
         if article.isFavorite { parts.append("favorite") }
         if article.hasMedia { parts.append("has audio") }
-        // The full text goes last: VoiceOver reads the label, then the
-        // value, so it is heard at the end of the row's announcement.
-        if let fullText = spokenFullText, !fullText.isEmpty { parts.append(fullText) }
+        // The preview goes after the article's info, so it is heard
+        // in the same order it is shown. When the full text is in the
+        // cache it takes the preview's place — it starts with the
+        // same text and goes on from there — and goes last: VoiceOver
+        // reads the label, then the value, so it is heard at the end
+        // of the row's announcement.
+        if let fullText = spokenFullText, !fullText.isEmpty {
+            parts.append(fullText)
+        } else if showPreviews, !preview.isEmpty {
+            parts.append(preview)
+        }
         return parts.joined(separator: ", ")
     }
 }
