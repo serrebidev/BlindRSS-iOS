@@ -194,14 +194,17 @@ extension AppleIntelligence {
         try? article.modelContext?.save()
     }
 
-    /// Briefing items for the articles published since a moment: the
-    /// bounded material a time-scoped library question is answered
-    /// from (see `askLibrary`), in the same shape `briefing(of:)`
-    /// builds.
-    @MainActor static func recentItems(since: Date) -> [(title: String, feed: String, snippet: String)] {
-        ArticleQuery.recent(since: since).map { article in
-            (title: article.title, feed: article.feed?.title ?? "",
-             snippet: HTMLText.plainText(from: String((article.summary ?? article.content).prefix(1500))))
+    /// Installs the window fetch `askLibrary` answers time-scoped
+    /// questions from (see `recentItemsProvider` in
+    /// AppleIntelligence.swift for why it is installed, not called
+    /// directly). Called from the app's init and from
+    /// AskLibraryIntent, which can run without a window.
+    @MainActor static func installRecentItemsProvider() {
+        recentItemsProvider = { since in
+            ArticleQuery.recent(since: since).map { article in
+                (title: article.title, feed: article.feed?.title ?? "",
+                 snippet: HTMLText.plainText(from: String((article.summary ?? article.content).prefix(1500))))
+            }
         }
     }
 
@@ -412,6 +415,7 @@ struct AskLibraryIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
+        AppleIntelligence.installRecentItemsProvider()
         do {
             let answer = try await AppleIntelligence.askLibrary(question)
             return .result(value: answer, dialog: "\(answer)")

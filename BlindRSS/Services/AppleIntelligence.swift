@@ -101,6 +101,23 @@ enum AppleIntelligence {
         .joined(separator: "\n")
     }
 
+    /// The window fetch `askLibrary` answers time-scoped questions
+    /// from. The fetch itself is installed by the app target
+    /// (AppIntents.swift, `installRecentItemsProvider`) because it
+    /// needs the shared SwiftData container, which the unit-test
+    /// target does not compile — this file is compiled into both
+    /// targets, AppIntents.swift only into the app. Uninstalled,
+    /// every window reads empty, which is also the test library's
+    /// truth (it starts empty).
+    @MainActor static var recentItemsProvider: @MainActor (Date) -> [(title: String, feed: String, snippet: String)] = { _ in [] }
+
+    /// Briefing items for the articles published since a moment: the
+    /// bounded material a time-scoped library question is answered
+    /// from, in the same shape `briefing(of:)` builds.
+    @MainActor static func recentItems(since: Date) -> [(title: String, feed: String, snippet: String)] {
+        recentItemsProvider(since)
+    }
+
     /// A time window a library question scopes itself to ("a summary
     /// of articles from the last hour"), pure and unit-tested: the
     /// window's length in seconds and how to name it in the plain
