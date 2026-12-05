@@ -6,6 +6,19 @@
 	<array>
 		<string>org.serrebidev.BlindRSS.refresh</string>
 	</array>
+	<!-- Podcast media over plain HTTP: a large share of podcast
+	     enclosures are still served over http://, or reach their file
+	     through an http:// redirect, and AVPlayer obeys App Transport
+	     Security — with no exception declared, every such episode
+	     failed to load and podcasts simply did not play. This is the
+	     media-only exception: it covers AVFoundation playback, while
+	     feed fetching and every other connection keep the default
+	     TLS-required policy. -->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoadsInMedia</key>
+		<true/>
+	</dict>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

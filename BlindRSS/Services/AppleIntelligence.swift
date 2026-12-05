@@ -223,10 +223,12 @@ enum AppleIntelligence {
     /// sideloaded builds (AltStore) sign with a development profile
     /// that never contains it. App Store builds carry no embedded
     /// profile, and there the model's availability decides instead.
-    /// The entitlement never decides whether the cloud is attempted —
-    /// Brandon wants it attempted, with the on-device model as the
-    /// fallback (0.1.20) — only how long a failure backs off before
-    /// the next attempt, and what Settings says about it.
+    /// The entitlement decides whether the cloud is attempted (see
+    /// `shouldAttemptPrivateCloud`): 0.1.20's try-first on every build
+    /// put the attempt back on builds without it, and on device that
+    /// attempt crashes the app, so a build that cannot carry the
+    /// entitlement never makes it. It also picks how long a failure
+    /// backs off before the next attempt, and what Settings says.
     static let hasPrivateCloudEntitlement: Bool = {
         guard let url = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
               let data = try? Data(contentsOf: url) else { return true }
@@ -250,10 +252,31 @@ enum AppleIntelligence {
         #if canImport(FoundationModels)
         if #available(iOS 27, *) {
             let enabled = UserDefaults.standard.object(forKey: "appleIntelligence.privateCloud") as? Bool ?? true
-            return enabled && Date() >= cloudRetryAfter && PrivateCloudComputeLanguageModel().isAvailable
+            return shouldAttemptPrivateCloud(entitled: hasPrivateCloudEntitlement, enabled: enabled,
+                                             retryAfter: cloudRetryAfter, now: Date(),
+                                             modelAvailable: PrivateCloudComputeLanguageModel().isAvailable)
         }
         #endif
         return false
+    }
+
+    /// Whether a Private Cloud Compute attempt may start, pure and
+    /// unit-tested. The entitlement gates the attempt: without it the
+    /// cloud model object is a trap — the 0.1.19 audit found its
+    /// construction and requests "error, hang, or rate-limit" on a
+    /// build Apple has not approved, and with 0.1.20's try-first
+    /// restored, Summarize on Brandon's iPhone (AltStore build,
+    /// iOS 27) crashed the app outright. A thrown error or a hang
+    /// is containable (the 20-second timeout and the failure backoff
+    /// handle those); a trap in the attempt is not — the abandoned
+    /// task's crash takes the whole process with it. So builds whose
+    /// profile lacks the entitlement never attempt the cloud and run
+    /// everything on device. Builds that can carry it — entitled
+    /// profiles, and App Store builds, which carry no embedded
+    /// profile and read as entitled — keep the try-first behaviour
+    /// with its timeout and backoff.
+    static func shouldAttemptPrivateCloud(entitled: Bool, enabled: Bool, retryAfter: Date, now: Date, modelAvailable: Bool) -> Bool {
+        entitled && enabled && now >= retryAfter && modelAvailable
     }
 
     // MARK: Cloud attempt backoff
@@ -286,7 +309,7 @@ enum AppleIntelligence {
         #if canImport(FoundationModels)
         if #available(iOS 27, *) {
             guard hasPrivateCloudEntitlement else {
-                return "This build does not carry Apple's Private Cloud Compute entitlement (approved App Store builds do). The cloud is tried first when it reports available, but without the entitlement that can only fail, so attempts back off for a week after each failure and everything runs on the on-device model."
+                return "This build does not carry Apple's Private Cloud Compute entitlement (approved App Store builds do). Without it the cloud model cannot run — attempting it crashed the app — so the cloud is not attempted and everything runs on the on-device model."
             }
             let model = PrivateCloudComputeLanguageModel()
             switch model.availability {

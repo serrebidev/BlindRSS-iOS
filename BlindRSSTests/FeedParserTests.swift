@@ -1200,3 +1200,98 @@ final class SiteRulesParityTests: XCTestCase {
         XCTAssertFalse(ID3Notes.isMP3("https://c.example/ep.m4a"))
     }
 }
+
+/// Private Cloud Compute attempt decision: with 0.1.20's try-first
+/// restored on every build, Summarize crashed the app on an AltStore
+/// build (no PCC entitlement) — the cloud model object on a build
+/// Apple has not approved is a trap, and no timeout or backoff can
+/// contain a trap. The attempt is gated on the entitlement again;
+/// these tests pin the decision so the gate cannot silently reopen.
+final class PrivateCloudAttemptTests: XCTestCase {
+    private let past = Date(timeIntervalSince1970: 1_000)
+    private let now = Date(timeIntervalSince1970: 2_000)
+    private let future = Date(timeIntervalSince1970: 3_000)
+
+    func testUnentitledBuildNeverAttempts() {
+        // Available model, setting on, backoff long past: still no
+        // attempt. This is the crash configuration.
+        XCTAssertFalse(AppleIntelligence.shouldAttemptPrivateCloud(
+            entitled: false, enabled: true, retryAfter: past, now: now, modelAvailable: true))
+    }
+
+    func testEntitledBuildAttemptsWhenAllClear() {
+        XCTAssertTrue(AppleIntelligence.shouldAttemptPrivateCloud(
+            entitled: true, enabled: true, retryAfter: past, now: now, modelAvailable: true))
+    }
+
+    func testEntitledBuildWaitsOutBackoff() {
+        XCTAssertFalse(AppleIntelligence.shouldAttemptPrivateCloud(
+            entitled: true, enabled: true, retryAfter: future, now: now, modelAvailable: true))
+    }
+
+    func testSettingOffMeansNoAttempt() {
+        XCTAssertFalse(AppleIntelligence.shouldAttemptPrivateCloud(
+            entitled: true, enabled: false, retryAfter: past, now: now, modelAvailable: true))
+    }
+
+    func testUnavailableModelMeansNoAttempt() {
+        XCTAssertFalse(AppleIntelligence.shouldAttemptPrivateCloud(
+            entitled: true, enabled: true, retryAfter: past, now: now, modelAvailable: false))
+    }
+}
+
+
+/// Podcast playback: episodes whose media is served over plain
+/// http:// — still a large share of podcast enclosures, directly or
+/// through a redirect — failed to load at all, because the app
+/// declared no App Transport Security exception and AVPlayer obeys
+/// ATS. The parser half (the http:// address survives parsing as the
+/// episode's media) and the plist half (the media-only exception is
+/// declared) are both pinned here; either one missing breaks playback
+/// for those podcasts again.
+final class PodcastPlaybackTests: XCTestCase {
+    func testHTTPEnclosureParsesToMediaURL() throws {
+        let xml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel>
+        <title>HTTP Podcast</title><link>https://example.com</link>
+        <item><title>Episode HTTP</title><link>https://example.com/1</link>
+        <guid>ep-http</guid><pubDate>Mon, 20 Oct 2026 07:00:00 GMT</pubDate>
+        <description>Notes</description>
+        <enclosure url="http://media.example.com/ep1.mp3" type="audio/mpeg" length="123"/>
+        </item></channel></rss>
+        """
+        let feed = try FeedParser.parse(data: Data(xml.utf8), sourceURL: URL(string: "https://example.com/feed.xml")!)
+        XCTAssertEqual(feed.entries[0].mediaURL, "http://media.example.com/ep1.mp3")
+        XCTAssertEqual(feed.entries[0].mediaType, "audio/mpeg")
+    }
+
+    /// The test bundle is hosted by the app (TEST_HOST), so
+    /// Bundle.main is the app bundle and its Info.plist is the one
+    /// that ships.
+    func testMediaPlaybackAllowsPlainHTTP() {
+        let ats = Bundle.main.infoDictionary?["NSAppTransportSecurity"] as? [String: Any]
+        XCTAssertEqual(ats?["NSAllowsArbitraryLoadsInMedia"] as? Bool, true,
+                       "NSAllowsArbitraryLoadsInMedia must be set or http:// podcast enclosures cannot load")
+        // The exception is media-only: the blanket allowance that
+        // would also loosen feed fetching must stay off.
+        XCTAssertNil(ats?["NSAllowsArbitraryLoads"])
+    }
+}
+
+
+/// The article list's row prefetch skips its main-thread HTML strip
+/// when the full-text cache already holds the article (the Back-button
+/// lag fix): rows re-appear on every return to the list, and stripping
+/// again bought nothing. These tests pin the store/lookup round trip
+/// the skip is predicated on.
+@MainActor
+final class FullTextCacheTests: XCTestCase {
+    func testStoredBlocksAreFoundByLookup() {
+        let cache = FullTextCache()
+        XCTAssertNil(cache.blocks(for: "feed:1"))
+        cache.store([ReaderBlock(isHeading: false, text: "Body text")], for: "feed:1")
+        XCTAssertEqual(cache.blocks(for: "feed:1")?.first?.text, "Body text")
+        XCTAssertNil(cache.blocks(for: "feed:2"))
+    }
+}
