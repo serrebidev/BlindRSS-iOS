@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.28
+
+Three fixes from a hands-on report.
+
+- Summarize no longer crashes the app. On builds without Apple's Private Cloud Compute entitlement, attempting the cloud model can crash outright instead of failing cleanly, so the cloud is now only attempted on builds that carry the entitlement; every other build answers on-device. Entitled builds keep trying the cloud first, with the 20-second cap and backoff from 0.1.20.
+- Backing out of an article is no longer laggy. The reader was re-processing the article's full HTML every time the screen updated — including during the back transition itself. The text is now prepared once per article, and article rows no longer reload text the app already has.
+- Podcasts play again. Episodes served over plain HTTP were rejected by the player because the app had never allowed HTTP media loads; media may now load over HTTP, while feed fetching keeps the strict secure-connection rules. The player also reports failures honestly instead of announcing "Playing" when nothing is playing, and says so when an episode has no playable audio.
+
+
 ## 0.1.27
 
 - Add Feed moves existing subscriptions such as Good Vibes into the named category while keeping their episode history. Miniflux sync also applies category changes made on another device.
