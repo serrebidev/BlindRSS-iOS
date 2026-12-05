@@ -650,7 +650,7 @@ enum FTREngine {
     }
 
     /// All elements matching the pattern, in document order.
-    static func matches(_ root: DOMNode, _ pattern: String) -> [DOMNode] {
+    fileprivate static func matches(_ root: DOMNode, _ pattern: String) -> [DOMNode] {
         var out: [DOMNode] = []
         for compiled in compile(pattern) {
             var nodes: [DOMNode] = []
@@ -665,11 +665,11 @@ enum FTREngine {
 
     /// Whether this one element is a match (used for strip rules,
     /// evaluated while pruning, where the ancestor chain is complete).
-    static func nodeMatches(_ node: DOMNode, _ pattern: String) -> Bool {
+    fileprivate static func nodeMatches(_ node: DOMNode, _ pattern: String) -> Bool {
         compile(pattern).contains { nodeMatches(node, $0) }
     }
 
-    static func nodeMatches(_ node: DOMNode, _ compiled: Pattern) -> Bool {
+    fileprivate static func nodeMatches(_ node: DOMNode, _ compiled: Pattern) -> Bool {
         !compiled.steps.isEmpty && matchesPath(node, compiled.steps, compiled.steps.count - 1)
     }
 
