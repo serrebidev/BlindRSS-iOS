@@ -267,10 +267,12 @@ final class HTMLTextTests: XCTestCase {
     }
 
     // Article list previews (0.1.30): the derivation and the
-    // derive-once memo behind the rows, kept in this existing class
-    // on purpose — a new test class changed the parallel test plan
-    // and one simulator clone's host died with it in the gate runs
-    // of 2026-12-05; the suite count stays at main's.
+    // derive-once memo behind the rows. (They started life in their
+    // own test class; the gate failures of 2026-12-05 were chased
+    // through a bisect that briefly blamed the class — the real
+    // failure was testArticlePreviewFlattensNewlines catching that
+    // the derivation kept double spaces at paragraph breaks. The
+    // tests live here now, beside the HTMLText tests they resemble.)
     func testArticlePreviewPrefersFullTextOverFeedText() throws {
         XCTAssertEqual(ArticlePreview.text(fullText: "Full text wins.", feedText: "Feed text."),
                        "Full text wins.")

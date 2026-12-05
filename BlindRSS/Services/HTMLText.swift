@@ -916,9 +916,12 @@ enum ArticlePreview {
     /// caller's, done once (see `ArticlePreviewMemo`); this only
     /// flattens and truncates, at a word boundary.
     static func text(fullText: String?, feedText: String) -> String {
+        // One line, single-spaced: paragraph breaks and other
+        // whitespace runs collapse to one space.
         let source = (fullText.flatMap { $0.isEmpty ? nil : $0 } ?? feedText)
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmingCharacters(in: .whitespaces)
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
         guard source.count > maxCharacters else { return source }
         var cut = String(source.prefix(maxCharacters))
         if let lastSpace = cut.lastIndex(of: " ") { cut = String(cut[..<lastSpace]) }
