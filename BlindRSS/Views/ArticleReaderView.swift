@@ -42,7 +42,7 @@ struct ArticleReaderView: View {
         // article that is a visible stall, felt most when backing out
         // of the article, where the pop transition needs the reader's
         // last frames and the list's first frame at the same time.
-        textMemo.prepare(for: article)
+        let _ = textMemo.prepare(for: article)
         let feedText = textMemo.feedText
         let bodyBlocks = (showTranslation ? translatedBlocks : nil) ?? fullText ?? textMemo.feedBlocks
         let descriptionChapters = textMemo.descriptionChapters
