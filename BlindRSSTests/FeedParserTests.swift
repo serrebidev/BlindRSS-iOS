@@ -265,6 +265,42 @@ final class HTMLTextTests: XCTestCase {
         XCTAssertTrue(text.contains("Lets everyone build their own solutions."), text)
         XCTAssertTrue(text.contains("That era is behind us."), text)
     }
+
+    // Article list previews (0.1.30): the derivation and the
+    // derive-once memo behind the rows, kept in this existing class
+    // on purpose — a new test class changed the parallel test plan
+    // and one simulator clone's host died with it in the gate runs
+    // of 2026-12-05; the suite count stays at main's.
+    func testArticlePreviewPrefersFullTextOverFeedText() throws {
+        XCTAssertEqual(ArticlePreview.text(fullText: "Full text wins.", feedText: "Feed text."),
+                       "Full text wins.")
+        XCTAssertEqual(ArticlePreview.text(fullText: "", feedText: "Feed text."), "Feed text.")
+        XCTAssertEqual(ArticlePreview.text(fullText: nil, feedText: "Feed text."), "Feed text.")
+    }
+
+    func testArticlePreviewFlattensNewlines() throws {
+        XCTAssertEqual(ArticlePreview.text(fullText: nil, feedText: "One\n\nTwo"), "One Two")
+    }
+
+    func testArticlePreviewTruncatesAtAWordBoundary() throws {
+        let long = String(repeating: "word ", count: 100).trimmingCharacters(in: .whitespaces)
+        let preview = ArticlePreview.text(fullText: nil, feedText: long)
+        XCTAssertTrue(preview.hasSuffix("…"))
+        XCTAssertLessThanOrEqual(preview.count, ArticlePreview.maxCharacters + 1)
+        // No partial word: everything before the ellipsis is whole
+        // words from the start of the text.
+        XCTAssertTrue(long.hasPrefix(String(preview.dropLast())))
+    }
+
+    func testArticlePreviewMemoDerivesOncePerArticle() throws {
+        let memo = ArticlePreviewMemo()
+        var derivations = 0
+        let derive = { derivations += 1; return "Preview \(derivations)" }
+        XCTAssertEqual(memo.preview(for: "a", derive: derive), "Preview 1")
+        XCTAssertEqual(memo.preview(for: "a", derive: derive), "Preview 1")
+        XCTAssertEqual(derivations, 1)
+        XCTAssertEqual(memo.preview(for: "b", derive: derive), "Preview 2")
+    }
 }
 
 final class OPMLServiceTests: XCTestCase {
@@ -1095,44 +1131,6 @@ final class AppleIntelligenceTests: XCTestCase {
         } catch {
             XCTAssertEqual(error.localizedDescription, status.message)
         }
-    }
-}
-
-
-/// Article list previews (0.1.30): the pure derivation and the
-/// derive-once memo behind the rows.
-final class ArticlePreviewTests: XCTestCase {
-    func testPrefersFullTextOverFeedText() throws {
-        XCTAssertEqual(ArticlePreview.text(fullText: "Full text wins.", feedText: "Feed text."),
-                       "Full text wins.")
-        XCTAssertEqual(ArticlePreview.text(fullText: "", feedText: "Feed text."), "Feed text.")
-        XCTAssertEqual(ArticlePreview.text(fullText: nil, feedText: "Feed text."), "Feed text.")
-    }
-
-    func testFlattensNewlines() throws {
-        XCTAssertEqual(ArticlePreview.text(fullText: nil, feedText: "One\n\nTwo"), "One Two")
-    }
-
-    func testTruncatesAtAWordBoundary() throws {
-        throw XCTSkip("BISECT2: temporarily skipped to isolate the test-process crash")
-        let long = String(repeating: "word ", count: 100).trimmingCharacters(in: .whitespaces)
-        let preview = ArticlePreview.text(fullText: nil, feedText: long)
-        XCTAssertTrue(preview.hasSuffix("…"))
-        XCTAssertLessThanOrEqual(preview.count, ArticlePreview.maxCharacters + 1)
-        // No partial word: everything before the ellipsis is whole
-        // words from the start of the text.
-        XCTAssertTrue(long.hasPrefix(String(preview.dropLast())))
-    }
-
-    func testMemoDerivesOncePerArticle() throws {
-        throw XCTSkip("BISECT2: temporarily skipped to isolate the test-process crash")
-        let memo = ArticlePreviewMemo()
-        var derivations = 0
-        let derive = { derivations += 1; return "Preview \(derivations)" }
-        XCTAssertEqual(memo.preview(for: "a", derive: derive), "Preview 1")
-        XCTAssertEqual(memo.preview(for: "a", derive: derive), "Preview 1")
-        XCTAssertEqual(derivations, 1)
-        XCTAssertEqual(memo.preview(for: "b", derive: derive), "Preview 2")
     }
 }
 
