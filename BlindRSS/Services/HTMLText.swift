@@ -247,10 +247,13 @@ extension HTMLText {
         let generic = SiteRules.cleaned(scoredBlocks(root), host: host)
         var best = generic
         // A fivefilters body rule names the article container directly.
-        // It wins when it recovers a real article at least half the
-        // generic extraction's length — the generic's classic failure
-        // is a longer comments section or rail — while a rule matching
-        // some short wrong node can never take the article away.
+        // It wins when it recovers a real article at least a quarter
+        // of the generic extraction's length: the generic's classic
+        // failures are a longer comments section, and its sibling
+        // append inflating its total with neighbouring containers —
+        // often including the very container the rule names — while a
+        // rule matching some short wrong node can still never take
+        // the article away.
         if let rule, !rule.body.isEmpty {
             let genericLength = generic.reduce(0) { $0 + $1.text.count }
             for pattern in rule.body {
@@ -260,7 +263,7 @@ extension HTMLText {
                 }
                 let ruled = SiteRules.cleaned(blocks, host: host)
                 let ruledLength = ruled.reduce(0) { $0 + $1.text.count }
-                if ruledLength >= 200, genericLength < 200 || ruledLength * 2 >= genericLength {
+                if ruledLength >= 200, genericLength < 200 || ruledLength * 4 >= genericLength {
                     best = ruled
                     break
                 }
