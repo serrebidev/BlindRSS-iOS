@@ -409,7 +409,15 @@ private struct ArticleRow: View {
         .onAppear {
             // Text articles prefetch their full text as rows appear, so
             // it is ready to be read at the end of the row's announcement.
-            if !article.hasMedia {
+            // The cache check comes first: rows re-appear every time the
+            // list comes back (leaving the reader, scrolling), and the
+            // strip below faults in the article's full text — content is
+            // not among the query's fetched properties — and strips its
+            // HTML on the main thread. Once the cache holds the article
+            // there is nothing to prefetch, so skip the strip entirely;
+            // every visible row paying it again on the way back from the
+            // reader was a felt lag on the Back button.
+            if !article.hasMedia, FullTextCache.shared.blocks(for: article.id) == nil {
                 let content = HTMLText.plainText(from: article.content)
                 let feedText = content.isEmpty ? HTMLText.plainText(from: article.summary) : content
                 FullTextCache.shared.prefetch(articleID: article.id, url: article.url, feedText: feedText)

@@ -26,6 +26,7 @@ struct ArticleReaderView: View {
     @State private var aiText: String?
     @State private var isThinking = false
     @State private var question = ""
+    @State private var textMemo = ReaderTextMemo()
     @AppStorage("appleIntelligence.enabled") private var appleIntelligenceEnabled = true
     let article: Article
 
@@ -33,12 +34,18 @@ struct ArticleReaderView: View {
     private var lemmyPost: (base: String, id: String)? { ForumService.lemmyPost(from: article.url) }
 
     var body: some View {
-        // Strip the HTML once per render. Body text and description
-        // chapters each used to strip it, and chapters did so twice.
-        let plainContent = HTMLText.plainText(from: article.content)
-        let feedText = plainContent.isEmpty ? HTMLText.plainText(from: article.summary) : plainContent
-        let bodyBlocks = (showTranslation ? translatedBlocks : nil) ?? fullText ?? HTMLText.blocks(fromPlainText: feedText)
-        let descriptionChapters = YouTubeService.chapters(fromDescription: plainContent)
+        // The article's text derivations come from the memo, computed
+        // once per article — not once per render, as before. Body
+        // re-evaluates on every player state change, progress tick of
+        // a fetch, and question keystroke, and each pass re-stripped
+        // the article's full HTML and rebuilt its blocks; on a long
+        // article that is a visible stall, felt most when backing out
+        // of the article, where the pop transition needs the reader's
+        // last frames and the list's first frame at the same time.
+        textMemo.prepare(for: article)
+        let feedText = textMemo.feedText
+        let bodyBlocks = (showTranslation ? translatedBlocks : nil) ?? fullText ?? textMemo.feedBlocks
+        let descriptionChapters = textMemo.descriptionChapters
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 Text(article.title)
@@ -517,6 +524,30 @@ private struct CreateImageButton: View {
                 }
             }
         }
+    }
+}
+
+/// One article's text derivations for the reader, computed once and
+/// kept: the feed text (the content's HTML stripped, the summary when
+/// the content is empty), the reader blocks built from it, and the
+/// chapters listed in the description. A plain class, deliberately not
+/// @Observable: filling it during a body pass must never invalidate
+/// the view. The reader gets a fresh identity per article (ContentView
+/// tags it with the article id), so the memo starts empty for each new
+/// article; the stored id also covers reuse without a new identity.
+private final class ReaderTextMemo {
+    private var articleID: String?
+    private(set) var feedText = ""
+    private(set) var feedBlocks: [ReaderBlock] = []
+    private(set) var descriptionChapters: [Chapter] = []
+
+    func prepare(for article: Article) {
+        guard articleID != article.id else { return }
+        articleID = article.id
+        let plainContent = HTMLText.plainText(from: article.content)
+        feedText = plainContent.isEmpty ? HTMLText.plainText(from: article.summary) : plainContent
+        feedBlocks = HTMLText.blocks(fromPlainText: feedText)
+        descriptionChapters = YouTubeService.chapters(fromDescription: plainContent)
     }
 }
 
