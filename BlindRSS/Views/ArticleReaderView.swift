@@ -42,10 +42,10 @@ struct ArticleReaderView: View {
         // article that is a visible stall, felt most when backing out
         // of the article, where the pop transition needs the reader's
         // last frames and the list's first frame at the same time.
-        let _ = textMemo.prepare(for: article)
-        let feedText = textMemo.feedText
-        let bodyBlocks = (showTranslation ? translatedBlocks : nil) ?? fullText ?? textMemo.feedBlocks
-        let descriptionChapters = textMemo.descriptionChapters
+        let memo = textMemo.prepare(for: article)
+        let feedText = memo.feedText
+        let bodyBlocks = (showTranslation ? translatedBlocks : nil) ?? fullText ?? memo.feedBlocks
+        let descriptionChapters = memo.descriptionChapters
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 Text(article.title)
@@ -541,13 +541,15 @@ private final class ReaderTextMemo {
     private(set) var feedBlocks: [ReaderBlock] = []
     private(set) var descriptionChapters: [Chapter] = []
 
-    func prepare(for article: Article) {
-        guard articleID != article.id else { return }
+    @discardableResult
+    func prepare(for article: Article) -> ReaderTextMemo {
+        guard articleID != article.id else { return self }
         articleID = article.id
         let plainContent = HTMLText.plainText(from: article.content)
         feedText = plainContent.isEmpty ? HTMLText.plainText(from: article.summary) : plainContent
         feedBlocks = HTMLText.blocks(fromPlainText: feedText)
         descriptionChapters = YouTubeService.chapters(fromDescription: plainContent)
+        return self
     }
 }
 
