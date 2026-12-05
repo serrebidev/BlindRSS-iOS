@@ -465,7 +465,7 @@ enum AppleIntelligence {
             // answer, not a failure, and needs no model at all.
             if let window = recentWindow(for: asked) {
                 let since = Date().addingTimeInterval(-window.seconds)
-                let items = await MainActor.run { recentItems(since: since) }
+                let items = await MainActor.run { Self.recentItems(since: since) }
                 guard !items.isEmpty else { return "No articles arrived \(window.label)." }
                 guard status.isAvailable else { throw AppleIntelligenceError(message: status.message) }
                 return try await run(.question(asked), text: briefingText(for: items))
@@ -493,7 +493,7 @@ enum AppleIntelligence {
                         // bounded digest of the newest articles
                         // instead of failing.
                         guard isContextOverflow(error) else { throw error }
-                        let items = await MainActor.run { recentItems(since: .distantPast) }
+                        let items = await MainActor.run { Self.recentItems(since: .distantPast) }
                         guard !items.isEmpty else { throw error }
                         return try await run(.question(asked), text: briefingText(for: items))
                     }
