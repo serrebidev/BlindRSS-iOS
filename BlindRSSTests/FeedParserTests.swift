@@ -1006,6 +1006,38 @@ final class AppleIntelligenceTests: XCTestCase {
         XCTAssertEqual(lines[1], "Feed: Title 2. xxxxxxxxxx")
     }
 
+    func testRecentWindowDetectsSpokenWindows() {
+        let lastHour = AppleIntelligence.recentWindow(for: "Give me a summary of articles from the last hour")
+        XCTAssertEqual(lastHour?.seconds, 3600)
+        XCTAssertEqual(lastHour?.label, "the last hour")
+        XCTAssertEqual(AppleIntelligence.recentWindow(for: "the last 1 hour")?.label, "the last hour")
+        let threeHours = AppleIntelligence.recentWindow(for: "What happened in the past 3 hours?")
+        XCTAssertEqual(threeHours?.seconds, 3 * 3600)
+        XCTAssertEqual(threeHours?.label, "the last 3 hours")
+        let minutes = AppleIntelligence.recentWindow(for: "Summarize the last 30 minutes")
+        XCTAssertEqual(minutes?.seconds, 30 * 60)
+        XCTAssertEqual(minutes?.label, "the last 30 minutes")
+        XCTAssertNil(AppleIntelligence.recentWindow(for: "What did my feeds say about the election this week?"))
+    }
+
+    func testRecentWindowTodayRunsFromStartOfDay() {
+        var components = DateComponents()
+        components.year = 2026; components.month = 12; components.day = 5; components.hour = 12
+        let noon = Calendar.current.date(from: components)!
+        let today = AppleIntelligence.recentWindow(for: "Summarize today's articles", now: noon)
+        XCTAssertEqual(today?.seconds, 12 * 3600)
+        XCTAssertEqual(today?.label, "today")
+    }
+
+    /// A time-scoped question whose window is empty answers plainly
+    /// instead of failing — and needs no model, so it answers even
+    /// here, where the simulator has none. (The test library starts
+    /// empty, so its last hour holds nothing.)
+    func testLastHourQuestionWithEmptyWindowAnswersPlainly() async throws {
+        let answer = try await AppleIntelligence.askLibrary("Give me a summary of articles from the last hour")
+        XCTAssertEqual(answer, "No articles arrived in the last hour.")
+    }
+
     func testVisualSearchRelevanceCountsSharedWords() {
         XCTAssertEqual(AppleIntelligence.relevance(of: "Golden Gate Bridge closes for repairs", to: ["Golden Gate Bridge"]), 3)
         XCTAssertEqual(AppleIntelligence.relevance(of: "A cat naps", to: ["dog"]), 0)
@@ -1063,6 +1095,42 @@ final class AppleIntelligenceTests: XCTestCase {
         } catch {
             XCTAssertEqual(error.localizedDescription, status.message)
         }
+    }
+}
+
+
+/// Article list previews (0.1.30): the pure derivation and the
+/// derive-once memo behind the rows.
+final class ArticlePreviewTests: XCTestCase {
+    func testPrefersFullTextOverFeedText() {
+        XCTAssertEqual(ArticlePreview.text(fullText: "Full text wins.", feedText: "Feed text."),
+                       "Full text wins.")
+        XCTAssertEqual(ArticlePreview.text(fullText: "", feedText: "Feed text."), "Feed text.")
+        XCTAssertEqual(ArticlePreview.text(fullText: nil, feedText: "Feed text."), "Feed text.")
+    }
+
+    func testFlattensNewlines() {
+        XCTAssertEqual(ArticlePreview.text(fullText: nil, feedText: "One\n\nTwo"), "One Two")
+    }
+
+    func testTruncatesAtAWordBoundary() {
+        let long = String(repeating: "word ", count: 100).trimmingCharacters(in: .whitespaces)
+        let preview = ArticlePreview.text(fullText: nil, feedText: long)
+        XCTAssertTrue(preview.hasSuffix("…"))
+        XCTAssertLessThanOrEqual(preview.count, ArticlePreview.maxCharacters + 1)
+        // No partial word: everything before the ellipsis is whole
+        // words from the start of the text.
+        XCTAssertTrue(long.hasPrefix(String(preview.dropLast())))
+    }
+
+    func testMemoDerivesOncePerArticle() {
+        let memo = ArticlePreviewMemo()
+        var derivations = 0
+        let derive = { derivations += 1; return "Preview \(derivations)" }
+        XCTAssertEqual(memo.preview(for: "a", derive: derive), "Preview 1")
+        XCTAssertEqual(memo.preview(for: "a", derive: derive), "Preview 1")
+        XCTAssertEqual(derivations, 1)
+        XCTAssertEqual(memo.preview(for: "b", derive: derive), "Preview 2")
     }
 }
 
