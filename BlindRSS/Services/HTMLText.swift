@@ -902,3 +902,49 @@ enum ID3Notes {
         return HTMLText.blocks(fromPlainText: isHTML ? HTMLText.plainText(from: notes.content) : notes.content)
     }
 }
+
+/// A list row's preview of its article (Settings, Reading: "Article
+/// previews in the list"): the start of the best text the app already
+/// has, so the article's subject is clear without opening it.
+enum ArticlePreview {
+    /// Characters kept: about three lines of list text.
+    static let maxCharacters = 280
+
+    /// The preview from the texts the app has for an article: the
+    /// recovered full text when the cache holds it, else the feed's
+    /// own text. Pure and unit-tested — the HTML stripping is the
+    /// caller's, done once (see `ArticlePreviewMemo`); this only
+    /// flattens and truncates, at a word boundary.
+    static func text(fullText: String?, feedText: String) -> String {
+        let source = (fullText.flatMap { $0.isEmpty ? nil : $0 } ?? feedText)
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespaces)
+        guard source.count > maxCharacters else { return source }
+        var cut = String(source.prefix(maxCharacters))
+        if let lastSpace = cut.lastIndex(of: " ") { cut = String(cut[..<lastSpace]) }
+        return cut.trimmingCharacters(in: .whitespaces) + "…"
+    }
+}
+
+/// Row previews, derived at most once per article. Rows render often
+/// and the derivation faults in the article's text and strips its
+/// HTML — the cost that made the list lag before 0.1.29 — so the
+/// first derivation is kept and every later render reads the kept
+/// text. Nothing here fetches: a preview only uses text the app
+/// already has.
+final class ArticlePreviewMemo {
+    static let shared = ArticlePreviewMemo()
+
+    private var previews: [String: String] = [:]
+    private var order: [String] = []
+    private let limit = 200
+
+    func preview(for articleID: String, derive: () -> String) -> String {
+        if let kept = previews[articleID] { return kept }
+        let text = derive()
+        previews[articleID] = text
+        order.append(articleID)
+        while order.count > limit { previews.removeValue(forKey: order.removeFirst()) }
+        return text
+    }
+}
