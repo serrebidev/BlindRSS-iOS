@@ -1106,7 +1106,6 @@ final class AppleIntelligenceTests: XCTestCase {
 /// derive-once memo behind the rows.
 final class ArticlePreviewTests: XCTestCase {
     func testPrefersFullTextOverFeedText() throws {
-        throw XCTSkip("BISECT: temporarily skipped to isolate the test-process crash in the gate runs on this branch")
         XCTAssertEqual(ArticlePreview.text(fullText: "Full text wins.", feedText: "Feed text."),
                        "Full text wins.")
         XCTAssertEqual(ArticlePreview.text(fullText: "", feedText: "Feed text."), "Feed text.")
@@ -1114,12 +1113,10 @@ final class ArticlePreviewTests: XCTestCase {
     }
 
     func testFlattensNewlines() throws {
-        throw XCTSkip("BISECT: temporarily skipped to isolate the test-process crash in the gate runs on this branch")
         XCTAssertEqual(ArticlePreview.text(fullText: nil, feedText: "One\n\nTwo"), "One Two")
     }
 
     func testTruncatesAtAWordBoundary() throws {
-        throw XCTSkip("BISECT: temporarily skipped to isolate the test-process crash in the gate runs on this branch")
         let long = String(repeating: "word ", count: 100).trimmingCharacters(in: .whitespaces)
         let preview = ArticlePreview.text(fullText: nil, feedText: long)
         XCTAssertTrue(preview.hasSuffix("…"))
@@ -1130,7 +1127,6 @@ final class ArticlePreviewTests: XCTestCase {
     }
 
     func testMemoDerivesOncePerArticle() throws {
-        throw XCTSkip("BISECT: temporarily skipped to isolate the test-process crash in the gate runs on this branch")
         let memo = ArticlePreviewMemo()
         var derivations = 0
         let derive = { derivations += 1; return "Preview \(derivations)" }
