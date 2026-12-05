@@ -217,7 +217,13 @@ final class AudioPlayer {
             playURL(local, article: article, resumeAt: start)
             return
         }
-        guard let media = article.mediaURL, let url = URL(string: media) else { return }
+        guard let media = article.mediaURL, let url = URL(string: media) else {
+            // Silent before: Play on an episode whose media address is
+            // missing or unusable did nothing at all — no sound, no
+            // message — which reads as "podcasts do not play".
+            Announcer.announce("This episode has no playable audio.")
+            return
+        }
         playURL(url, article: article, resumeAt: start)
     }
 
@@ -246,16 +252,27 @@ final class AudioPlayer {
                     }
                     self.applyRate()
                     self.isPlaying = true
+                    self.updateNowPlaying()
+                    Announcer.announce("Playing \(article.title).")
                 } else if item.status == .failed {
+                    // isPlaying was set before the item loaded and never
+                    // cleared here, so a failed episode sat in a fake
+                    // "playing" state (Pause offered, nothing playing).
+                    self.isPlaying = false
+                    self.updateNowPlaying()
                     Announcer.announce("Playback failed. \(item.error?.localizedDescription ?? "")")
                 }
             }
         }
+        // Play is requested now so loading starts, but "Playing" is
+        // only announced (and isPlaying only set) when the item is
+        // ready — see the status observation above. Announcing it here
+        // told the listener playback had started when the episode then
+        // failed to load (an http:// enclosure refused by App
+        // Transport Security, say), which reads as broken playback.
         player.play()
         applyRate()
-        isPlaying = true
         updateNowPlaying()
-        Announcer.announce("Playing \(article.title).")
     }
 
     func togglePlayPause() {
