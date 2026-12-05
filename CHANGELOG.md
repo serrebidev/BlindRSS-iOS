@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.29
+
+Same three fixes as 0.1.28, which never published: its release build failed because the reader's new prepare-once call sat in the view body as a plain statement, which SwiftUI's view builder rejects. That call is now a discarded declaration and the build passes. 0.1.28's tag stays unused.
+
 ## 0.1.28
 
 Three fixes from a hands-on report.
