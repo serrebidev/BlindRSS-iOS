@@ -288,14 +288,17 @@ extension HTMLText {
     /// contents, so the blocks are found by scanning the raw page.
     static func jsonLDBlocks(fromPage html: String) -> [ReaderBlock]? {
         var candidates: [String] = []
-        let lower = html.lowercased()
-        var search = lower.startIndex
-        while let tagStart = lower.range(of: "<script", range: search..<lower.endIndex) {
-            guard let tagEnd = lower.range(of: ">", range: tagStart.upperBound..<lower.endIndex) else { break }
-            let tag = lower[tagStart.lowerBound..<tagEnd.upperBound]
+        // Search the original string case-insensitively: indices from
+        // a lowercased copy do not line up in the original when
+        // lowercasing changes length (U+0130 İ becomes two characters),
+        // so a page whose title holds such a character lost every block.
+        var search = html.startIndex
+        while let tagStart = html.range(of: "<script", options: .caseInsensitive, range: search..<html.endIndex) {
+            guard let tagEnd = html.range(of: ">", range: tagStart.upperBound..<html.endIndex) else { break }
+            let tag = html[tagStart.lowerBound..<tagEnd.upperBound]
             search = tagEnd.upperBound
-            guard tag.contains("ld+json") else { continue }
-            guard let close = lower.range(of: "</script", range: tagEnd.upperBound..<lower.endIndex) else { break }
+            guard tag.lowercased().contains("ld+json") else { continue }
+            guard let close = html.range(of: "</script", options: .caseInsensitive, range: tagEnd.upperBound..<html.endIndex) else { break }
             let raw = String(html[tagEnd.upperBound..<close.lowerBound])
             search = close.upperBound
             guard let data = raw.data(using: .utf8),
@@ -350,10 +353,12 @@ extension HTMLText {
     /// exists after scripts run.
     static func ampURL(fromPage html: String, base: String) -> URL? {
         guard let baseURL = URL(string: base) else { return nil }
-        let lower = html.lowercased()
-        var search = lower.startIndex
-        while let tagStart = lower.range(of: "<link", range: search..<lower.endIndex) {
-            guard let tagEnd = lower.range(of: ">", range: tagStart.upperBound..<lower.endIndex) else { break }
+        // Case-insensitive search on the original string, for the same
+        // reason as jsonLDBlocks: lowercased-copy indices do not slice
+        // the original when lowercasing changes length.
+        var search = html.startIndex
+        while let tagStart = html.range(of: "<link", options: .caseInsensitive, range: search..<html.endIndex) {
+            guard let tagEnd = html.range(of: ">", range: tagStart.upperBound..<html.endIndex) else { break }
             let tag = String(html[tagStart.lowerBound..<tagEnd.upperBound])
             search = tagEnd.upperBound
             guard tag.lowercased().contains("amphtml") else { continue }
@@ -628,6 +633,9 @@ private enum SiteRules {
 enum FTREngine {
     struct Pattern {
         var steps: [Step] = []
+        /// The [n] after a parenthesised union, (//a | //b)[n]: the nth
+        /// node of the whole match set, in document order. A [n] on a
+        /// step lives on that step instead (see Step.positional).
         var positional: Int?
     }
 
@@ -635,6 +643,10 @@ enum FTREngine {
         var tag: String
         var childAxis: Bool
         var predicates: [Predicate] = []
+        /// A bare [n] on this step: the node must be the nth sibling
+        /// element matching this step's tag and predicates, counting
+        /// only element siblings (XPath position, not document order).
+        var positional: Int?
     }
 
     indirect enum Predicate {
@@ -678,6 +690,10 @@ enum FTREngine {
 
     private static func matchesPath(_ node: DOMNode, _ steps: [Step], _ index: Int) -> Bool {
         guard stepMatches(node, steps[index]) else { return false }
+        if let position = steps[index].positional, position >= 1,
+           !isNthSibling(node, step: steps[index], position: position) {
+            return false
+        }
         if index == 0 { return true }
         if steps[index].childAxis {
             return node.parent.map { matchesPath($0, steps, index - 1) } ?? false
@@ -686,6 +702,19 @@ enum FTREngine {
         while let current = ancestor {
             if matchesPath(current, steps, index - 1) { return true }
             ancestor = current.parent
+        }
+        return false
+    }
+
+    /// Whether this node is the nth element sibling matching the
+    /// step, counting element siblings only, in document order.
+    private static func isNthSibling(_ node: DOMNode, step: Step, position: Int) -> Bool {
+        guard let parent = node.parent else { return false }
+        var seen = 0
+        for case .node(let sibling) in parent.children {
+            guard stepMatches(sibling, step) else { continue }
+            seen += 1
+            if sibling === node { return seen == position }
         }
         return false
     }
@@ -761,7 +790,13 @@ enum FTREngine {
                 index = text.index(after: close)
                 let trimmed = content.trimmingCharacters(in: .whitespaces)
                 if !trimmed.isEmpty, trimmed.allSatisfy(\.isNumber) {
-                    if positional == nil { positional = Int(trimmed) }
+                    // A [n] belongs to this step: div[1] is the first
+                    // div child of its parent, not the first div in the
+                    // document. Folding it into the pattern's positional
+                    // (the old behaviour) made strip rules drop the
+                    // wider set — every ul under every direct div child
+                    // instead of the one under the first.
+                    if step.positional == nil { step.positional = Int(trimmed) }
                     continue
                 }
                 guard let predicate = parsePredicate(content) else { return nil }
@@ -1089,7 +1124,20 @@ private final class DOMNode {
                 if let group = radioName(raw) { stack[stack.count - 1].radioNames.insert(group) }
                 continue
             }
-            if voidTags.contains(name) { continue }
+            // Void elements carry no children and never go on the stack,
+            // but they stay in the tree with their attributes: rule
+            // patterns match on them (a single-page //link, an img
+            // strip), and dropping them made those rules dead. br and
+            // input are handled above and never reach this branch.
+            if voidTags.contains(name) {
+                let rawAttributes = String(decoding: bytes[(nameStart + name.utf8.count)..<tagEnd], as: UTF8.self)
+                let node = DOMNode(tag: name, attributes: classAndID(rawAttributes), rawAttributes: rawAttributes)
+                if !droppedTags.contains(name) {
+                    node.parent = stack[stack.count - 1]
+                    stack[stack.count - 1].children.append(.node(node))
+                }
+                continue
+            }
             let rawAttributes = String(decoding: bytes[(nameStart + name.utf8.count)..<tagEnd], as: UTF8.self)
             if closesParagraph.contains(name), stack.count > 1, stack[stack.count - 1].tag == "p" {
                 stack.removeLast()
