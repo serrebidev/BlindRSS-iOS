@@ -1463,6 +1463,85 @@ final class FullTextImprovementTests: XCTestCase {
         XCTAssertNil(HTMLText.ampURL(fromPage: "<html><body><p>Plain.</p></body></html>", base: "https://amp.test/story"))
     }
 
+    func testJSONLDWithNonASCIIBeforeScriptExtracts() {
+        // İ (U+0130) lowercases to two characters, so indices taken
+        // from a lowercased copy of the page no longer slice the
+        // original: the embedded block was lost and only the teaser
+        // survived.
+        let body = "Embedded paragraph marker, the full wire story about the ferry decision, with the council vote, the funding split, the harbour authority response, the reaction from the crews, and the construction timeline all spelled out in detail for the reader."
+        let html = """
+        <html><head><title>İstanbul ferry decision</title><script type="application/ld+json">{"@context":"https://schema.org","@type":"NewsArticle","headline":"Ferry decision","articleBody":"\(body)"}</script></head>
+        <body><div class="shell"><p>Teaser marker only, a short preview of the story that the site shows before its scripts run and the rest of the page loads.</p></div></body></html>
+        """
+        let text = extractedText(html)
+        XCTAssertTrue(text.contains("Embedded paragraph marker"), "JSON-LD block after a non-ASCII title was not used")
+        XCTAssertFalse(text.contains("Teaser marker"), "teaser beat the embedded article")
+    }
+
+    func testAMPLinkWithNonASCIITitleFound() {
+        let html = "<html><head><title>İstanbul story</title><link rel=\"amphtml\" href=\"https://amp.test/story/amp\"></head><body><p>Shell.</p></body></html>"
+        XCTAssertEqual(HTMLText.ampURL(fromPage: html, base: "https://amp.test/story")?.absoluteString,
+                       "https://amp.test/story/amp")
+    }
+
+    func testFTRStripPositionalOnlyRemovesFirstDivList() {
+        // The bundled Verge rule //*[@id="content"]/div[1]/ul: the [1]
+        // belongs to the div step, so only the list under the first
+        // direct div child is stripped — never the article lists under
+        // the second child.
+        let rules = """
+        # host: verge.test
+        strip: //*[@id="content"]/div[1]/ul
+        """
+        withRules(rules) {
+            let html = """
+            <html><body><div id="content">
+            <div><ul><li>First list item marker, a navigation list under the first child that the strip rule should remove entirely from the story.</li></ul></div>
+            <div><p>Article paragraph one marker, the real story, with the decision, the vote count, and the reaction in the chamber, long enough to stand as article text on its own.</p><ul><li>Article list item marker, a list of points inside the story that must survive because it sits under the second child.</li></ul><p>Article paragraph two marker, continuing the report with the timeline and the next steps the council announced for the coming weeks.</p></div>
+            </div></body></html>
+            """
+            let text = extractedText(html, "https://verge.test/story")
+            XCTAssertFalse(text.contains("First list item marker"), "positional strip removed more than the first div's list")
+            XCTAssertTrue(text.contains("Article list item marker"), "article list under the second div was stripped")
+            XCTAssertTrue(text.contains("Article paragraph one marker"))
+        }
+    }
+
+    func testFTRBodyRuleStepPositionalSelectsSecondDiv() {
+        // A [n] on a middle step of a body rule names that child, not
+        // the nth match in the document.
+        let rules = """
+        # host: steppos.test
+        body: //div[@id='content']/div[2]
+        """
+        withRules(rules) {
+            let html = """
+            <html><body><div id="content">
+            <div><p>First div paragraph marker, a long opening section that the positional body rule must skip, with its own complete account of the announcement, the reaction from the chamber, and the funding split behind the decision.</p></div>
+            <div><p>Second div paragraph marker, the section the body rule selects, with the decision, the vote count, the reaction in the chamber, and the timeline for the work ahead, all spelled out in full detail here.</p></div>
+            </div></body></html>
+            """
+            let text = extractedText(html, "https://steppos.test/story")
+            XCTAssertTrue(text.contains("Second div paragraph marker"), "step positional did not select the second div")
+            XCTAssertFalse(text.contains("First div paragraph marker"), "first div leaked past the positional body rule")
+        }
+    }
+
+    func testSinglePageLinkFromLinkElement() {
+        // The bundled NYTimes single-page selector names a <link> in
+        // the head; void elements were dropped from the tree, so it
+        // could never match and extraction stayed on the partial page.
+        let rules = """
+        # host: nytimes.test
+        single_page_link: //link[contains(@href, 'pagewanted=all')]
+        """
+        withRules(rules) {
+            let html = "<html><head><link href=\"/story?pagewanted=all\"></head><body><p>Story part one.</p></body></html>"
+            XCTAssertEqual(HTMLText.singlePageURL(fromPage: html, pageURL: "https://nytimes.test/story")?.absoluteString,
+                           "https://nytimes.test/story?pagewanted=all")
+        }
+    }
+
     func testBundledRulesParseAndCompile() {
         let rules = FTRRuleParser.parse(SiteRulesData.bundledText)
         XCTAssertGreaterThanOrEqual(rules.count, 30)
