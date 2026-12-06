@@ -483,7 +483,14 @@ enum AppleIntelligence {
             if let window = recentWindow(for: asked) {
                 let since = Date().addingTimeInterval(-window.seconds)
                 let items = await MainActor.run { Self.recentItems(since: since) }
-                guard !items.isEmpty else { return "No articles arrived \(window.label)." }
+                guard !items.isEmpty else {
+                    // The span labels read as a duration ("the last
+                    // hour"), so the answer needs "in"; "today" stands
+                    // on its own.
+                    return window.label == "today"
+                        ? "No articles arrived today."
+                        : "No articles arrived in \(window.label)."
+                }
                 guard status.isAvailable else { throw AppleIntelligenceError(message: status.message) }
                 return try await run(.question(asked), text: briefingText(for: items))
             }

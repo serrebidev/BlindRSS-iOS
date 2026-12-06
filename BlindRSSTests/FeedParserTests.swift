@@ -1084,6 +1084,18 @@ final class AppleIntelligenceTests: XCTestCase {
         XCTAssertEqual(answer, "No articles arrived in the last hour.")
     }
 
+    func testEmptyWindowAnswersPlainlyForHoursAndToday() async throws {
+        // The empty-window answer needs "in" before a span label
+        // ("the last 3 hours") but not before "today" — the missing
+        // preposition was the 0.1.30 gate failure (the answer read
+        // "No articles arrived the last hour.").
+        await MainActor.run { AppleIntelligence.recentItemsProvider = { _ in [] } }
+        let hours = try await AppleIntelligence.askLibrary("What happened in the past 3 hours?")
+        XCTAssertEqual(hours, "No articles arrived in the last 3 hours.")
+        let today = try await AppleIntelligence.askLibrary("Summarize today's articles")
+        XCTAssertEqual(today, "No articles arrived today.")
+    }
+
     func testVisualSearchRelevanceCountsSharedWords() {
         XCTAssertEqual(AppleIntelligence.relevance(of: "Golden Gate Bridge closes for repairs", to: ["Golden Gate Bridge"]), 3)
         XCTAssertEqual(AppleIntelligence.relevance(of: "A cat naps", to: ["dog"]), 0)
