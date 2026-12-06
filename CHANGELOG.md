@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.30
+
+- Asking for a summary of articles from the last hour works now. Ask Your Library sent time-scoped questions to the library search tool, which finds articles by what they say, not by when they arrived, so the question failed instead of answering. BlindRSS now answers it from the articles that actually arrived in the window — the last hour, the last few hours, today — through the same on-device path as a briefing, and when nothing arrived in the window it says so plainly instead of failing.
+- Article previews in the list: each row now shows the start of the article's text under its title and feed, and VoiceOver reads it after the article's info, so you can tell what an article is about without opening it. The preview uses only text the app already has and is worked out once per article, so the list stays as fast as 0.1.29 made it. Turn previews off in Settings, Reading, "Article previews in the list".
+
 ## 0.1.29
 
 Same three fixes as 0.1.28, which never published: its release build failed because the reader's new prepare-once call sat in the view body as a plain statement, which SwiftUI's view builder rejects. That call now binds the prepared text in the view body and the build passes. 0.1.28's tag stays unused.

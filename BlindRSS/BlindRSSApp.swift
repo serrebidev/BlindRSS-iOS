@@ -11,6 +11,9 @@ struct BlindRSSApp: App {
     @State private var player = AudioPlayer()
 
     init() {
+        // Ask Your Library's time-window fetch needs the shared
+        // SwiftData container, which only this target compiles.
+        MainActor.assumeIsolated { AppleIntelligence.installRecentItemsProvider() }
         // Google Cast discovery starts with the app (default media
         // receiver; no owner application id — see CastService).
         CastService.setup()

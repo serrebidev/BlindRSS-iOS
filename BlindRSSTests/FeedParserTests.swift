@@ -265,6 +265,44 @@ final class HTMLTextTests: XCTestCase {
         XCTAssertTrue(text.contains("Lets everyone build their own solutions."), text)
         XCTAssertTrue(text.contains("That era is behind us."), text)
     }
+
+    // Article list previews (0.1.30): the derivation and the
+    // derive-once memo behind the rows. (They started life in their
+    // own test class; the gate failures of 2026-12-05 were chased
+    // through a bisect that briefly blamed the class — the real
+    // failure was testArticlePreviewFlattensNewlines catching that
+    // the derivation kept double spaces at paragraph breaks. The
+    // tests live here now, beside the HTMLText tests they resemble.)
+    func testArticlePreviewPrefersFullTextOverFeedText() throws {
+        XCTAssertEqual(ArticlePreview.text(fullText: "Full text wins.", feedText: "Feed text."),
+                       "Full text wins.")
+        XCTAssertEqual(ArticlePreview.text(fullText: "", feedText: "Feed text."), "Feed text.")
+        XCTAssertEqual(ArticlePreview.text(fullText: nil, feedText: "Feed text."), "Feed text.")
+    }
+
+    func testArticlePreviewFlattensNewlines() throws {
+        XCTAssertEqual(ArticlePreview.text(fullText: nil, feedText: "One\n\nTwo"), "One Two")
+    }
+
+    func testArticlePreviewTruncatesAtAWordBoundary() throws {
+        let long = String(repeating: "word ", count: 100).trimmingCharacters(in: .whitespaces)
+        let preview = ArticlePreview.text(fullText: nil, feedText: long)
+        XCTAssertTrue(preview.hasSuffix("…"))
+        XCTAssertLessThanOrEqual(preview.count, ArticlePreview.maxCharacters + 1)
+        // No partial word: everything before the ellipsis is whole
+        // words from the start of the text.
+        XCTAssertTrue(long.hasPrefix(String(preview.dropLast())))
+    }
+
+    func testArticlePreviewMemoDerivesOncePerArticle() throws {
+        let memo = ArticlePreviewMemo()
+        var derivations = 0
+        let derive = { derivations += 1; return "Preview \(derivations)" }
+        XCTAssertEqual(memo.preview(for: "a", derive: derive), "Preview 1")
+        XCTAssertEqual(memo.preview(for: "a", derive: derive), "Preview 1")
+        XCTAssertEqual(derivations, 1)
+        XCTAssertEqual(memo.preview(for: "b", derive: derive), "Preview 2")
+    }
 }
 
 final class OPMLServiceTests: XCTestCase {
@@ -1004,6 +1042,58 @@ final class AppleIntelligenceTests: XCTestCase {
         XCTAssertEqual(lines.count, 3)
         XCTAssertEqual(lines[0], "Title 1. xxxxxxxxxx")
         XCTAssertEqual(lines[1], "Feed: Title 2. xxxxxxxxxx")
+    }
+
+    func testRecentWindowDetectsSpokenWindows() {
+        let lastHour = AppleIntelligence.recentWindow(for: "Give me a summary of articles from the last hour")
+        XCTAssertEqual(lastHour?.seconds, 3600)
+        XCTAssertEqual(lastHour?.label, "the last hour")
+        XCTAssertEqual(AppleIntelligence.recentWindow(for: "the last 1 hour")?.label, "the last hour")
+        let threeHours = AppleIntelligence.recentWindow(for: "What happened in the past 3 hours?")
+        XCTAssertEqual(threeHours?.seconds, 3 * 3600)
+        XCTAssertEqual(threeHours?.label, "the last 3 hours")
+        let minutes = AppleIntelligence.recentWindow(for: "Summarize the last 30 minutes")
+        XCTAssertEqual(minutes?.seconds, 30 * 60)
+        XCTAssertEqual(minutes?.label, "the last 30 minutes")
+        XCTAssertNil(AppleIntelligence.recentWindow(for: "What did my feeds say about the election this week?"))
+    }
+
+    func testRecentWindowTodayRunsFromStartOfDay() {
+        var components = DateComponents()
+        components.year = 2026; components.month = 12; components.day = 5; components.hour = 12
+        let noon = Calendar.current.date(from: components)!
+        let today = AppleIntelligence.recentWindow(for: "Summarize today's articles", now: noon)
+        XCTAssertEqual(today?.seconds, 12 * 3600)
+        XCTAssertEqual(today?.label, "today")
+    }
+
+    /// A time-scoped question whose window is empty answers plainly
+    /// instead of failing — and needs no model, so it answers even
+    /// here, where the simulator has none. (The test library starts
+    /// empty, so its last hour holds nothing.)
+    func testLastHourQuestionWithEmptyWindowAnswersPlainly() async throws {
+        // The hosted app installs the real store-backed provider at
+        // launch (BlindRSSApp.init), so this test's premise — an
+        // uninstalled provider reading every window empty — does not
+        // hold on its own: any article another test left in the shared
+        // store within the last hour makes askLibrary take the model
+        // path and throw here, where the simulator has no model. Pin
+        // the empty provider the premise needs.
+        await MainActor.run { AppleIntelligence.recentItemsProvider = { _ in [] } }
+        let answer = try await AppleIntelligence.askLibrary("Give me a summary of articles from the last hour")
+        XCTAssertEqual(answer, "No articles arrived in the last hour.")
+    }
+
+    func testEmptyWindowAnswersPlainlyForHoursAndToday() async throws {
+        // The empty-window answer needs "in" before a span label
+        // ("the last 3 hours") but not before "today" — the missing
+        // preposition was the 0.1.30 gate failure (the answer read
+        // "No articles arrived the last hour.").
+        await MainActor.run { AppleIntelligence.recentItemsProvider = { _ in [] } }
+        let hours = try await AppleIntelligence.askLibrary("What happened in the past 3 hours?")
+        XCTAssertEqual(hours, "No articles arrived in the last 3 hours.")
+        let today = try await AppleIntelligence.askLibrary("Summarize today's articles")
+        XCTAssertEqual(today, "No articles arrived today.")
     }
 
     func testVisualSearchRelevanceCountsSharedWords() {

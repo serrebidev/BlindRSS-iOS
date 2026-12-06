@@ -95,6 +95,15 @@ struct ArticleQuery: EntityStringQuery {
         return (try? LibraryContainer.shared.mainContext.fetch(descriptor)) ?? []
     }
 
+    /// The newest articles published at or after a moment — the ones
+    /// inside a time-scoped library question's window ("the last
+    /// hour"), newest first. The window sits at the head of the
+    /// newest-first list, so filtering the fetched head is exact for
+    /// any window the newest thousand articles cover.
+    @MainActor static func recent(since: Date, limit: Int = 1000) -> [Article] {
+        newest(limit: limit).filter { ($0.date ?? .distantPast) >= since }
+    }
+
     func entities(for identifiers: [String]) async throws -> [ArticleEntity] {
         await MainActor.run { Self.fetch(ids: identifiers).map(ArticleEntity.init) }
     }
@@ -183,6 +192,20 @@ extension AppleIntelligence {
         article.mediaURL = videoURL.absoluteString
         article.mediaType = videoURL.pathExtension.lowercased() == "m3u8" ? "application/vnd.apple.mpegurl" : "video/mp4"
         try? article.modelContext?.save()
+    }
+
+    /// Installs the window fetch `askLibrary` answers time-scoped
+    /// questions from (see `recentItemsProvider` in
+    /// AppleIntelligence.swift for why it is installed, not called
+    /// directly). Called from the app's init and from
+    /// AskLibraryIntent, which can run without a window.
+    @MainActor static func installRecentItemsProvider() {
+        recentItemsProvider = { since in
+            ArticleQuery.recent(since: since).map { article in
+                (title: article.title, feed: article.feed?.title ?? "",
+                 snippet: HTMLText.plainText(from: String((article.summary ?? article.content).prefix(1500))))
+            }
+        }
     }
 
     /// A briefing of the given articles (newest unread, usually).
@@ -392,6 +415,7 @@ struct AskLibraryIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
+        AppleIntelligence.installRecentItemsProvider()
         do {
             let answer = try await AppleIntelligence.askLibrary(question)
             return .result(value: answer, dialog: "\(answer)")
