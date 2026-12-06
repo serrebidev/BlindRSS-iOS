@@ -1072,6 +1072,14 @@ final class AppleIntelligenceTests: XCTestCase {
     /// here, where the simulator has none. (The test library starts
     /// empty, so its last hour holds nothing.)
     func testLastHourQuestionWithEmptyWindowAnswersPlainly() async throws {
+        // The hosted app installs the real store-backed provider at
+        // launch (BlindRSSApp.init), so this test's premise — an
+        // uninstalled provider reading every window empty — does not
+        // hold on its own: any article another test left in the shared
+        // store within the last hour makes askLibrary take the model
+        // path and throw here, where the simulator has no model. Pin
+        // the empty provider the premise needs.
+        await MainActor.run { AppleIntelligence.recentItemsProvider = { _ in [] } }
         let answer = try await AppleIntelligence.askLibrary("Give me a summary of articles from the last hour")
         XCTAssertEqual(answer, "No articles arrived in the last hour.")
     }
