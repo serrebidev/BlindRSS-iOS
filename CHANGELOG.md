@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.31
+
+- Full text finds the whole story more often. Articles whose body is published as JSON-LD, pages with no paragraph markup, and sites covered by the bundled fivefilters rules now extract properly instead of coming back empty or partial.
+- The Android Authority "add us as a preferred source on Google Search" promo is no longer read as part of the article. Only the exact promo wording in short heading, paragraph or list blocks is removed; ordinary mentions of Google Search and everything around them stay.
+- When more than one copy of an article is available - the feed body, Miniflux, the publisher page - BlindRSS scores the copies and reads the most complete one, instead of taking the first copy that passed a simple length check. The reader also starts fetching the full text as soon as you open the article, while the feed body stays on screen.
+- Your reading settings now apply to full text the same way they apply to feed text, including link and image description preferences. Tables read one row at a time with the cells together, and header rows are announced as headings.
+- Full-text fetching is bounded. One shared 90-second budget covers the direct page, single-page and AMP variants, pagination (at most 3 pages, never revisiting a page) and fallbacks, and both AWS WAF challenge pages are recognised as gates instead of being read as articles. Third-party recovery services are off by default (Settings, Reading, off unless you turn it on) and only ever receive public article URLs with query and tracking parts stripped; if recovery is off, refused or fails, the feed text is kept.
+- An offline benchmark of the built-in extractor against Defuddle and the Rust edition's extractor (six saved articles, twenty runs each) found no reason to switch engines: Defuddle missed paragraphs, dropped a heading and was about forty times slower, so the native VoiceOver reader is unchanged.
+- Verification note: this release's app build and unit tests run in the release pipeline. VoiceOver heading and paragraph navigation on a real device has not yet been verified.
+
 ## 0.1.30
 
 - Asking for a summary of articles from the last hour works now. Ask Your Library sent time-scoped questions to the library search tool, which finds articles by what they say, not by when they arrived, so the question failed instead of answering. BlindRSS now answers it from the articles that actually arrived in the window — the last hour, the last few hours, today — through the same on-device path as a briefing, and when nothing arrived in the window it says so plainly instead of failing.
