@@ -42,8 +42,45 @@ enum HTMLText {
                                   with: "[Image: $1]", options: [.regularExpression, .caseInsensitive])
     }
 
+
+    // MARK: Android Authority preferred-source promo (issue #60)
+
+    /// The promo's two halves, verbatim (BlindRSS-Rust v0.1.138 c98d6cc is
+    /// the reference). The promo is ordinary prose and a list item with
+    /// generated classes and a link split across inline elements, so the
+    /// exact wording is the only stable signal. Matching is exact after
+    /// whitespace normalization, so prose that merely mentions Google
+    /// Search, or quotes the heading, is never removed.
+    static func isAndroidAuthorityPromo(_ text: String) -> Bool {
+        let normalized = text.components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }.joined(separator: " ")
+            .replacingOccurrences(of: " ?", with: "?")
+        return normalized == "Don\u{2019}t want to miss the best from Android Authority?"
+            || normalized == "Don't want to miss the best from Android Authority?"
+            || normalized == "Set us as a preferred source in Google Search to support us and make sure you never miss our latest exclusive reports, expert analysis, and much more."
+    }
+
+    /// Reader blocks with both promo halves removed.
+    static func stripAndroidAuthorityPromo(_ blocks: [ReaderBlock]) -> [ReaderBlock] {
+        blocks.filter { !isAndroidAuthorityPromo($0.text) }
+    }
+
+    /// Plain text with promo lines removed; host-scoped to
+    /// androidauthority.com, like the Rust text form, so a quote of the
+    /// promo on another site stays.
+    static func stripAndroidAuthorityPromoText(_ text: String, url: String) -> String {
+        let host = URL(string: url)?.host?.lowercased() ?? ""
+        guard host == "androidauthority.com" || host.hasSuffix(".androidauthority.com") else { return text }
+        return text.components(separatedBy: "\n")
+            .filter { !isAndroidAuthorityPromo($0.trimmingCharacters(in: CharacterSet(charactersIn: " \t*-\u{2022}"))) }
+            .joined(separator: "\n")
+    }
+
     static func plainText(from html: String?) -> String {
         guard var text = html, !text.isEmpty else { return "" }
+        // The promo line filter below only fires when both halves are on
+        // the page (Rust parity): a lone quoted heading is prose.
+        let hasPromoPair = text.contains("want to miss the best from") && text.contains("Set us as a")
         // Drop script/style bodies entirely. <video>/<audio> inner content is
         // the fallback for players without media support: WordPress puts a
         // bare <a href=x.mp4>x.mp4</a> there, read as a URL line mid-article
@@ -87,6 +124,9 @@ enum HTMLText {
         var collapsed: [String] = []
         var lastBlank = true
         for line in lines {
+            // The promo heading and body are whole lines here (issue #60);
+            // the body may carry the bullet the list rewrite added.
+            if hasPromoPair, isAndroidAuthorityPromo(line.trimmingCharacters(in: CharacterSet(charactersIn: " \t*-\u{2022}"))) { continue }
             if line.isEmpty {
                 if !lastBlank { collapsed.append("") }
                 lastBlank = true
@@ -157,7 +197,8 @@ struct ReaderBlock: Hashable {
 extension HTMLText {
     /// Feed text as reader paragraphs: one block per line of plainText.
     static func blocks(fromPlainText text: String) -> [ReaderBlock] {
-        text.split(separator: "\n").map { ReaderBlock(isHeading: false, text: String($0)) }
+        stripAndroidAuthorityPromo(
+            text.split(separator: "\n").map { ReaderBlock(isHeading: false, text: String($0)) })
     }
 
     // MARK: Video pages
@@ -242,7 +283,7 @@ extension HTMLText {
         let root = DOMNode.parse(html, prune: SiteRules.pruner(host: host, rule: rule))
         if SiteRules.matches(host, "theregister.com") || SiteRules.matches(host, "theregister.co.uk"),
            let story = SiteRules.registerBlocks(root) {
-            return story
+            return stripAndroidAuthorityPromo(story)
         }
         let generic = SiteRules.cleaned(scoredBlocks(root), host: host)
         var best = generic
@@ -278,7 +319,7 @@ extension HTMLText {
             let bestLength = best.reduce(0) { $0 + $1.text.count }
             if embeddedLength > bestLength { best = SiteRules.cleaned(embedded, host: host) }
         }
-        return best
+        return stripAndroidAuthorityPromo(best)
     }
 
     /// The article as the publisher embedded it: a JSON-LD block's
