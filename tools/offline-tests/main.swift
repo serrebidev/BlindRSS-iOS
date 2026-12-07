@@ -126,5 +126,32 @@ check("62 feed path settings match", feedText.contains("(https://example.com/det
 UserDefaults.standard.set(false, forKey: "reader.links")
 UserDefaults.standard.set(false, forKey: "reader.altText")
 
+
+// MARK: Issue #63 - WAF gates, deadline, recovery URL protection
+
+check("63 AWS WAF JavaScript challenge is gated",
+      FetchFallbacks.looksGated(fixture("aws_waf_js_challenge.html")))
+check("63 AWS WAF CAPTCHA challenge is gated",
+      FetchFallbacks.looksGated(fixture("aws_waf_captcha.html")))
+check("63 article about AWS WAF is not gated",
+      !FetchFallbacks.looksGated("<html><body><article><p>Amazon announced new AWS WAF rules on Tuesday. The managed rule groups now block more automated traffic, the company said in a detailed post for customers.</p></article></body></html>"))
+check("63 challenge copy cannot be a candidate",
+      HTMLText.articleBlocks(fromPage: fixture("aws_waf_captcha.html"), url: "https://example.com/story")
+        .allSatisfy { !$0.text.contains("Type the characters") })
+
+check("63 recovery URL strips query and fragment",
+      RecoveryPolicy.sanitizedURL("https://example.com/story?utm_source=feed&token=secret#top") == "https://example.com/story")
+check("63 recovery URL keeps public path and port",
+      RecoveryPolicy.sanitizedURL("https://example.com:8443/a/b?x=1") == "https://example.com:8443/a/b")
+for bad in ["https://192.168.1.10/story?x=1", "https://10.0.0.5/story", "https://172.16.3.4/story",
+            "https://127.0.0.1/story", "https://169.254.1.1/story", "http://localhost/story?x=1",
+            "https://printer.local/story", "file:///etc/passwd", "https://[::1]/story"] {
+    check("63 recovery refuses non-public \(bad)", RecoveryPolicy.sanitizedURL(bad) == nil)
+}
+check("63 deadline expires", FullTextDeadline(limit: 5, start: Date(timeIntervalSinceNow: -10)).isExpired)
+check("63 deadline has time left", !FullTextDeadline(limit: 90).isExpired)
+check("63 deadline remaining is bounded", FullTextDeadline(limit: 5, start: Date(timeIntervalSinceNow: -10)).remaining() == 0)
+check("63 pagination is bounded", FullTextDeadline.paginationLimit >= 1 && FullTextDeadline.paginationLimit <= 5)
+
 print(failures == 0 ? "ALL PASS" : "\(failures) FAILURES")
 exit(failures == 0 ? 0 : 1)

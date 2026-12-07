@@ -123,6 +123,7 @@ struct SettingsView: View {
     @AppStorage("reader.quotes") private var readerQuotes = false
     @AppStorage("reader.links") private var readerLinks = false
     @AppStorage("reader.altText") private var readerAltText = false
+    @AppStorage("fullText.thirdPartyRecovery") private var thirdPartyRecovery = false
     @AppStorage("appleIntelligence.enabled") private var appleIntelligenceEnabled = true
     @AppStorage("appleIntelligence.privateCloud") private var privateCloudEnabled = true
 
@@ -243,6 +244,8 @@ struct SettingsView: View {
                         .accessibilityHint("Reads each link's address after its text in feed articles.")
                     Toggle("Say image descriptions", isOn: $readerAltText)
                         .accessibilityHint("Reads image alt text as Image descriptions in feed articles.")
+                    Toggle("Allow third-party full-text recovery", isOn: $thirdPartyRecovery)
+                        .accessibilityHint("When a site blocks the app, lets reader services such as Jina, Smry and the Wayback Machine try to recover the article. The article address, without any query parameters, is sent to the service. Off by default.")
                     Picker("Search covers", selection: $searchScope) {
                         Text("Titles only").tag("titles")
                         Text("Titles and article text").tag("titlesText")

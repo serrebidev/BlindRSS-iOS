@@ -1,0 +1,10 @@
+<html><head><title>Verifying your browser</title>
+<script src="https://a0.awsstatic.com/s_code/js/3.0/awswaf.js"></script>
+<script>
+window.awsWafCookieDomainList = [];
+AwsWafIntegration.saveReferrer();
+AwsWafIntegration.getToken().then(function(token) { document.cookie = "aws-waf-token=" + token; });
+</script>
+</head><body>
+<div id="challenge-container">Please wait while we verify you are not a robot. This check runs automatically in your browser and only takes a moment.</div>
+</body></html>

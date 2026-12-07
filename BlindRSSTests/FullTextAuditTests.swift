@@ -131,6 +131,45 @@ final class FullTextAuditTests: XCTestCase {
         XCTAssertTrue(on.contains("[Image: The trophy on display]"))
     }
 
+    // MARK: Issue #63 - WAF gates, deadline, recovery URL protection
+
+    func testAWSWAFChallengesAreGated() {
+        let jsChallenge = """
+            <script>AwsWafIntegration.getToken();</script>
+            <div id="challenge-container">Please wait while we verify you are not a robot.</div>
+            """
+        let captcha = """
+            <script src="https://b.captcha.awswaf.com/b/captcha.js"></script>
+            <script>window.gokuProps = {};</script>
+            <div class="challenge-container">Type the characters you see in the image to continue.</div>
+            """
+        XCTAssertTrue(FetchFallbacks.looksGated(jsChallenge))
+        XCTAssertTrue(FetchFallbacks.looksGated(captcha))
+        XCTAssertFalse(FetchFallbacks.looksGated(
+            "<article><p>Amazon announced new AWS WAF rules on Tuesday for customers.</p></article>"))
+    }
+
+    func testRecoveryURLProtection() {
+        XCTAssertEqual(RecoveryPolicy.sanitizedURL("https://example.com/story?utm=1&token=x#top"),
+                       "https://example.com/story")
+        XCTAssertNil(RecoveryPolicy.sanitizedURL("https://192.168.1.10/story?x=1"))
+        XCTAssertNil(RecoveryPolicy.sanitizedURL("http://localhost/story"))
+        XCTAssertNil(RecoveryPolicy.sanitizedURL("https://printer.local/story"))
+    }
+
+    func testSharedDeadline() {
+        XCTAssertTrue(FullTextDeadline(limit: 5, start: Date(timeIntervalSinceNow: -10)).isExpired)
+        XCTAssertFalse(FullTextDeadline(limit: 90).isExpired)
+        XCTAssertLessThanOrEqual(FullTextDeadline.paginationLimit, 5)
+    }
+
+    // When recovery is unavailable or fails, fetchFullText throws and the
+    // reader keeps showing the feed body (ArticleReaderView bodyBlocks
+    // falls back to the feed blocks; FullTextCache.prefetch caches the
+    // feed text on notLonger). That preservation is a wiring property of
+    // Downloads/ArticleReaderView and is covered by the offline harness
+    // policy checks plus code review, not by a network test here.
+
     func testLonePromoHeadingIsKept() {
         XCTAssertTrue(HTMLText.plainText(from: "<p>Don’t want to miss the best from Android Authority?</p>")
             .contains("want to miss the best"))

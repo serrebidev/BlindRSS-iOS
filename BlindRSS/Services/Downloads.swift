@@ -104,6 +104,9 @@ enum FullTextService {
     static func fetchFullText(articleID: String, url: String, feedText: String,
                               transcribeVideo: Bool = false) async throws -> FullText {
         FTRRuleStore.refreshIfStale()
+        // One deadline for the whole recovery (issue #63): every source
+        // and fallback below shares it.
+        let deadline = FullTextDeadline(limit: 90)
         // A direct MP3 has no page to scrape, but its ID3 tag often carries
         // the complete show notes (desktop embedded_id3_metadata).
         if ID3Notes.isMP3(url), let mediaURL = URL(string: url) {
@@ -129,14 +132,14 @@ enum FullTextService {
         do {
             if let pageURL = URL(string: url), pageURL.scheme?.hasPrefix("http") == true {
                 do {
-                    var html = try await fetchPage(pageURL)
+                    var html = try await fetchPage(pageURL, deadline: deadline)
                     if FetchFallbacks.looksGated(html) { throw Failure.noArticle }
                     var currentURL = url
                     // A fivefilters single_page_link names the whole
                     // article on one page (a print or view-all version);
                     // when a rule names one, extract that page instead.
-                    if let single = HTMLText.singlePageURL(fromPage: html, pageURL: url),
-                       let singleHTML = try? await fetchPage(single), !FetchFallbacks.looksGated(singleHTML) {
+                    if !deadline.isExpired, let single = HTMLText.singlePageURL(fromPage: html, pageURL: url),
+                       let singleHTML = try? await fetchPage(single, deadline: deadline), !FetchFallbacks.looksGated(singleHTML) {
                         html = singleHTML
                         currentURL = single.absoluteString
                     }
@@ -145,8 +148,8 @@ enum FullTextService {
                     // The AMP version is the same story in far simpler
                     // markup; it rescues pages whose article only
                     // exists after scripts run.
-                    if textLength(direct) < 200, let amp = HTMLText.ampURL(fromPage: html, base: currentURL),
-                       let ampHTML = try? await fetchPage(amp), !FetchFallbacks.looksGated(ampHTML) {
+                    if textLength(direct) < 200, !deadline.isExpired, let amp = HTMLText.ampURL(fromPage: html, base: currentURL),
+                       let ampHTML = try? await fetchPage(amp, deadline: deadline), !FetchFallbacks.looksGated(ampHTML) {
                         let ampBlocks = HTMLText.articleBlocks(fromPage: ampHTML, url: url)
                         if textLength(ampBlocks) > textLength(direct) { direct = ampBlocks }
                     }
@@ -155,11 +158,15 @@ enum FullTextService {
                     // skipping anything already read.
                     if textLength(direct) >= 200 {
                         var seen = Set(direct.map(\.text))
+                        var visited: Set<String> = [url, currentURL]
                         var currentHTML = html
-                        for _ in 0..<3 {
-                            guard let next = HTMLText.nextPageURL(fromPage: currentHTML, pageURL: currentURL),
-                                  let nextHTML = try? await fetchPage(next),
+                        for _ in 0..<FullTextDeadline.paginationLimit {
+                            guard !deadline.isExpired,
+                                  let next = HTMLText.nextPageURL(fromPage: currentHTML, pageURL: currentURL),
+                                  !visited.contains(next.absoluteString),
+                                  let nextHTML = try? await fetchPage(next, deadline: deadline),
                                   !FetchFallbacks.looksGated(nextHTML) else { break }
+                            visited.insert(next.absoluteString)
                             let fresh = HTMLText.articleBlocks(fromPage: nextHTML, url: url)
                                 .filter { !seen.contains($0.text) }
                             if fresh.isEmpty { break }
@@ -175,8 +182,15 @@ enum FullTextService {
                 // only when no candidate so far is acceptable (issue #61).
                 if !candidates.contains(where: { isAcceptable($0, feedText: feedText) }),
                    !transcribeVideo || page == nil {
-                    let recovered = await fallbackBlocks(url: url)
-                    if !recovered.isEmpty { candidates.append(recovered) }
+                    // Third-party recovery is opt-in only, public URLs
+                    // only, and the services never see the query string
+                    // (issue #63). Without it the feed fallback below is
+                    // preserved untouched when recovery cannot run.
+                    if Self.thirdPartyRecoveryEnabled, !deadline.isExpired,
+                       let recoveryURL = RecoveryPolicy.sanitizedURL(url) {
+                        let recovered = await fallbackBlocks(url: recoveryURL, deadline: deadline)
+                        if !recovered.isEmpty { candidates.append(recovered) }
+                    }
                 }
             } else if best.isEmpty {
                 throw Failure.noLink
@@ -214,11 +228,18 @@ enum FullTextService {
     /// Desktop _fetch_page fallbacks, live sources first: Sky's translate
     /// proxy, the Jina and Smry readers, then the Wayback Machine. Each
     /// body is re-checked so a gate served by a fallback is never shown.
-    private static func fallbackBlocks(url: String) async -> [ReaderBlock] {
+    /// Whether the user has opted in to third-party full-text recovery
+    /// (Settings, Reading). Off by default: recovery services receive
+    /// the article URL, so sending it is the user's choice (issue #63).
+    static var thirdPartyRecoveryEnabled: Bool {
+        UserDefaults.standard.bool(forKey: "fullText.thirdPartyRecovery")
+    }
+
+    private static func fallbackBlocks(url: String, deadline: FullTextDeadline) async -> [ReaderBlock] {
         func body(_ target: URL?, accept: String = "text/html,application/xhtml+xml") async -> String? {
-            guard let target else { return nil }
+            guard let target, !deadline.isExpired else { return nil }
             var request = URLRequest(url: target)
-            request.timeoutInterval = 30
+            request.timeoutInterval = min(30, deadline.remaining())
             request.setValue(accept, forHTTPHeaderField: "Accept")
             guard let (data, response) = try? await URLSession.shared.data(for: request),
                   (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? false else { return nil }
@@ -295,9 +316,9 @@ enum FullTextService {
         return try JSONDecoder().decode(MinifluxFetchedContent.self, from: data).content
     }
 
-    private static func fetchPage(_ url: URL) async throws -> String {
+    private static func fetchPage(_ url: URL, deadline: FullTextDeadline? = nil) async throws -> String {
         var request = URLRequest(url: url)
-        request.timeoutInterval = 30
+        request.timeoutInterval = deadline.map { min(30, max(1, $0.remaining())) } ?? 30
         // The old "BlindRSS-iOS/0.1" agent got 403 and bot-check pages from
         // many news sites, and their text was then shown as the article.
         request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",

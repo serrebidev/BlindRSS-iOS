@@ -1499,6 +1499,71 @@ private final class DOMNode {
     private static func isDigit(_ b: UInt8) -> Bool { b >= 48 && b <= 57 }
 }
 
+
+/// A shared deadline for one full-text recovery (issue #63): Miniflux,
+/// the direct fetch, its AMP/single-page/pagination steps and every
+/// fallback share it, so a chain of slow sources cannot stretch a single
+/// article's recovery without bound.
+struct FullTextDeadline {
+    /// Continuation pages followed for one article, at most.
+    static let paginationLimit = 3
+    let start: Date
+    let limit: TimeInterval
+    init(limit: TimeInterval, start: Date = Date()) {
+        self.limit = limit
+        self.start = start
+    }
+    func remaining(now: Date = Date()) -> TimeInterval {
+        max(0, limit - now.timeIntervalSince(start))
+    }
+    var isExpired: Bool { remaining() <= 0 }
+}
+
+/// Which article URLs may be sent to a third-party recovery service at
+/// all, and in what form (issue #63): public http(s) URLs only, with the
+/// query and fragment removed - tracking parameters and signed tokens in
+/// a query string are the article reader's business, not a stranger's.
+enum RecoveryPolicy {
+    static func isPublicURL(_ url: String) -> Bool {
+        guard let parsed = URL(string: url), let scheme = parsed.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = parsed.host?.lowercased(), !host.isEmpty else { return false }
+        if host == "localhost" || host.hasSuffix(".local") || host.hasSuffix(".lan")
+            || host.hasSuffix(".home") || host.hasSuffix(".internal") { return false }
+        if let ip = ipv4(host) {
+            switch ip[0] {
+            case 0, 10, 127: return false
+            case 169: return ip[1] != 254
+            case 172: return !(16...31).contains(ip[1])
+            case 192: return ip[1] != 168
+            case 100: return !(64...127).contains(ip[1])
+            default: return ip[0] < 224
+            }
+        }
+        if host.contains(":") { // IPv6 literal
+            return !(host.hasPrefix("::1") || host.hasPrefix("fe8") || host.hasPrefix("fe9")
+                     || host.hasPrefix("fea") || host.hasPrefix("feb") || host.hasPrefix("fc") || host.hasPrefix("fd"))
+        }
+        return true
+    }
+
+    /// The URL as a recovery service may see it: scheme, host, port and
+    /// path only - or nil when the URL is not public at all.
+    static func sanitizedURL(_ url: String) -> String? {
+        guard isPublicURL(url), var parts = URLComponents(string: url) else { return nil }
+        parts.query = nil
+        parts.fragment = nil
+        return parts.url?.absoluteString
+    }
+
+    private static func ipv4(_ host: String) -> [Int]? {
+        let pieces = host.split(separator: ".")
+        guard pieces.count == 4 else { return nil }
+        let values = pieces.map { Int($0) }
+        return values.allSatisfy { $0 != nil } ? values.map { $0! } : nil
+    }
+}
+
 /// Pure halves of the desktop fetch fallback chain (article_extractor
 /// _fetch_page): live sources first, an archive copy last.
 enum FetchFallbacks {
@@ -1515,6 +1580,12 @@ enum FetchFallbacks {
         "as you were browsing, something about your browser made us think you were a bot",
         "performing security verification", "uses a security service to protect against malicious bots",
         "while the website verifies you are not a bot", "geo.captcha-delivery.com", "ct.captcha-delivery.com",
+        // AWS WAF (issue #63): the JavaScript challenge (AwsWafIntegration
+        // and its token cookie) and the CAPTCHA challenge (captcha.awswaf.com,
+        // gokuProps, the challenge container) both escaped detection - the
+        // markers are specific to WAF machinery, so an article *about* AWS
+        // WAF, which never carries them, is not gated.
+        "awswaf.com", "awswafintegration", "gokuprops", "awscaptcha", "challenge-container",
     ]
 
     static func looksGated(_ page: String) -> Bool {
