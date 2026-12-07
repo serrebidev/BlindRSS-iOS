@@ -1,0 +1,1 @@
+{"dependencies":{"defuddle":"0.19.13","jsdom":"25.0.1"},"description":"Pinned offline Defuddle for the issue #64 benchmark. Do not float these versions.","name":"blindrss-defuddle-benchmark","private":true,"type":"module"}

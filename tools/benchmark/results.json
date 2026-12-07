@@ -1,0 +1,158 @@
+{
+  "swift": {
+    "android_authority_promo.html": {
+      "median_ms": 1.3070106506347656,
+      "peak_rss_mb": 7.8125,
+      "missing": [],
+      "clutter": [],
+      "blocks": 2
+    },
+    "publisher_full.html": {
+      "median_ms": 0.5810260772705078,
+      "peak_rss_mb": 6.625,
+      "missing": [],
+      "clutter": [],
+      "blocks": 4
+    },
+    "miniflux_partial.html": {
+      "median_ms": 0.5899667739868164,
+      "peak_rss_mb": 6.65625,
+      "missing": [],
+      "clutter": [
+        "Credit: Example News staff photo",
+        "Photo: The MV Seabird",
+        "Read more:",
+        "Subscribe to our newsletter"
+      ],
+      "blocks": 7
+    },
+    "short_story.html": {
+      "median_ms": 0.14209747314453125,
+      "peak_rss_mb": 6.484375,
+      "missing": [],
+      "clutter": [],
+      "blocks": 1
+    },
+    "jsonld_only.html": {
+      "median_ms": 0.23305416107177734,
+      "peak_rss_mb": 6.765625,
+      "missing": [],
+      "clutter": [],
+      "blocks": 1
+    },
+    "structure.html": {
+      "median_ms": 0.3110170364379883,
+      "peak_rss_mb": 7.671875,
+      "missing": [],
+      "clutter": [],
+      "blocks": 8
+    }
+  },
+  "defuddle": {
+    "android_authority_promo.html": {
+      "median_ms": 20.14941699999997,
+      "peak_rss_mb": 187.515625,
+      "missing": [],
+      "clutter": [
+        "want to miss the best"
+      ],
+      "blocks": 3
+    },
+    "publisher_full.html": {
+      "median_ms": 15.159582999999998,
+      "peak_rss_mb": 174.875,
+      "missing": [],
+      "clutter": [],
+      "blocks": 4
+    },
+    "miniflux_partial.html": {
+      "median_ms": 15.812750000000051,
+      "peak_rss_mb": 182.40625,
+      "missing": [],
+      "clutter": [
+        "Credit: Example News staff photo",
+        "Photo: The MV Seabird",
+        "Read more:",
+        "Subscribe to our newsletter"
+      ],
+      "blocks": 7
+    },
+    "short_story.html": {
+      "median_ms": 23.150583000000097,
+      "peak_rss_mb": 194.421875,
+      "missing": [],
+      "clutter": [],
+      "blocks": 1
+    },
+    "jsonld_only.html": {
+      "median_ms": 27.179291000000035,
+      "peak_rss_mb": 195.375,
+      "missing": [
+        "main library reopens on Saturday",
+        "reading room has doubled in size"
+      ],
+      "clutter": [],
+      "blocks": 0
+    },
+    "structure.html": {
+      "median_ms": 37.981750000000034,
+      "peak_rss_mb": 214.890625,
+      "missing": [
+        "Season results"
+      ],
+      "clutter": [],
+      "blocks": 7
+    }
+  },
+  "rust": {
+    "android_authority_promo.html": {
+      "median_ms": 0.546209,
+      "peak_rss_mb": 119.453125,
+      "missing": [],
+      "clutter": [],
+      "blocks": 9
+    },
+    "publisher_full.html": {
+      "median_ms": 0.5155420000000001,
+      "peak_rss_mb": 118.90625,
+      "missing": [],
+      "clutter": [],
+      "blocks": 7
+    },
+    "miniflux_partial.html": {
+      "median_ms": 0.627708,
+      "peak_rss_mb": 118.96875,
+      "missing": [],
+      "clutter": [
+        "Credit: Example News staff photo",
+        "Photo: The MV Seabird",
+        "Read more:",
+        "Subscribe to our newsletter"
+      ],
+      "blocks": 10
+    },
+    "short_story.html": {
+      "median_ms": 0.242208,
+      "peak_rss_mb": 118.984375,
+      "missing": [],
+      "clutter": [
+        "All rights reserved"
+      ],
+      "blocks": 6
+    },
+    "jsonld_only.html": {
+      "median_ms": 0.340291,
+      "peak_rss_mb": 118.796875,
+      "missing": [],
+      "clutter": [],
+      "blocks": 1
+    },
+    "structure.html": {
+      "median_ms": 0.461375,
+      "peak_rss_mb": 118.875,
+      "missing": [],
+      "clutter": [],
+      "blocks": 12
+    }
+  }
+}

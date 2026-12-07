@@ -1,0 +1,14 @@
+[package]
+name = "blindrss-bench-rust-driver"
+version = "0.0.0"
+edition = "2021"
+
+# Benchmark driver for issue #64. The core crate is referenced by
+# relative path and expects the standard workspace layout: a
+# BlindRSS-Rust clone beside the BlindRSS-iOS clone (~/mark/work).
+# See ../README.md.
+[dependencies]
+blindrss-core = { path = "../../../../BlindRSS-Rust/crates/core" }
+
+[profile.release]
+debug = false
