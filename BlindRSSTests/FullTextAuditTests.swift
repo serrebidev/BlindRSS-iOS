@@ -47,6 +47,46 @@ final class FullTextAuditTests: XCTestCase {
         XCTAssertEqual(HTMLText.stripAndroidAuthorityPromoText(text, url: "https://example.com/story"), text)
     }
 
+    // MARK: Issue #61 - candidate selection
+
+    func testCompleteShortStoryIsAccepted() {
+        let blocks = HTMLText.articleBlocks(fromPage: """
+            <article><p>The council voted on Tuesday night. The old bridge will reopen in June, ending two years of detours for drivers across the river.</p></article>
+            """, url: "https://example.com/bridge")
+        XCTAssertLessThan(blocks.reduce(0) { $0 + $1.text.count }, 200)
+        XCTAssertTrue(HTMLText.isCompleteCandidate(blocks, feedText: "The council voted on Tuesday night."))
+    }
+
+    func testLongPartialMinifluxDoesNotBeatCompletePublisher() {
+        // The fixture pair lives in tools/fixtures (miniflux_partial.html /
+        // publisher_full.html) and is asserted end-to-end by the offline
+        // harness; here the scoring rule itself is pinned with blocks.
+        let feed = "The harbour ferry will return to full service next month."
+        let partial = [
+            ReaderBlock(isHeading: false, text: String(repeating: "The harbour ferry will return to full service next month, the authority said. ", count: 8)),
+            ReaderBlock(isHeading: false, text: "Credit: Example News staff photo."),
+            ReaderBlock(isHeading: false, text: "Read more: Everything you need to know about the summer ferry schedule."),
+            ReaderBlock(isHeading: false, text: "and the waiting crowd"),
+        ]
+        let complete = [
+            ReaderBlock(isHeading: false, text: "The harbour ferry will return to full service next month, the transit authority confirmed on Monday."),
+            ReaderBlock(isHeading: false, text: "The authority said a second vessel joins the route in August."),
+        ]
+        XCTAssertGreaterThan(HTMLText.candidateScore(complete, feedText: feed),
+                             HTMLText.candidateScore(partial, feedText: feed))
+        XCTAssertEqual(HTMLText.bestCandidate([partial, complete], feedText: feed), complete)
+    }
+
+    func testJSONLDOnlyStoryIsExtracted() {
+        let html = """
+            <html><head><script type="application/ld+json">{"@type":"NewsArticle","articleBody":"The main library reopens on Saturday after a year of repairs. Staff said every floor is accessible again, and the reading room has doubled in size for visitors."}</script></head>
+            <body><div><p>Menu</p><p>Search the site</p></div></body></html>
+            """
+        let blocks = HTMLText.articleBlocks(fromPage: html, url: "https://example.com/library")
+        XCTAssertTrue(blocks.map(\.text).joined(separator: " ").contains("main library reopens on Saturday"))
+        XCTAssertTrue(HTMLText.isCompleteCandidate(blocks, feedText: "The main library reopens on Saturday."))
+    }
+
     func testLonePromoHeadingIsKept() {
         XCTAssertTrue(HTMLText.plainText(from: "<p>Don’t want to miss the best from Android Authority?</p>")
             .contains("want to miss the best"))

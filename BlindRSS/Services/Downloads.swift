@@ -113,16 +113,20 @@ enum FullTextService {
             return FullText(blocks: blocks)
         }
         var best: [ReaderBlock] = []
+        var candidates: [[ReaderBlock]] = []
         var page: String?
         if articleID.hasPrefix("miniflux:"), let config = HostedConfig.load(), config.kind == .miniflux,
            let html = try? await minifluxContent(entryID: String(articleID.dropFirst("miniflux:".count)), config: config) {
             best = HTMLText.articleBlocks(fromPage: html, url: url)
+            if !best.isEmpty { candidates.append(best) }
         }
-        // A thin server extraction is often only part of the article (the
-        // site truncated what its fetcher saw), so anything short still
-        // earns a direct fetch and the longer result wins.
+        // Every source is compared, however long the server extraction is:
+        // a long Miniflux result can still be a partial story, and length
+        // alone must not block the publisher comparison (issue #61). The
+        // winner is chosen by HTMLText.candidateScore (story overlap,
+        // completeness, clutter), not by character count.
         var directError: Error?
-        if textLength(best) < 1000 {
+        do {
             if let pageURL = URL(string: url), pageURL.scheme?.hasPrefix("http") == true {
                 do {
                     var html = try await fetchPage(pageURL)
@@ -165,17 +169,20 @@ enum FullTextService {
                             currentURL = next.absoluteString
                         }
                     }
-                    if textLength(direct) > textLength(best) { best = direct }
+                    if !direct.isEmpty { candidates.append(direct) }
                 } catch { directError = error }
-                // Blocked or unreadable: the desktop fallback chain.
-                if textLength(best) < 200, !transcribeVideo || page == nil {
+                // Blocked or unreadable: the desktop fallback chain, but
+                // only when no candidate so far is acceptable (issue #61).
+                if !candidates.contains(where: { isAcceptable($0, feedText: feedText) }),
+                   !transcribeVideo || page == nil {
                     let recovered = await fallbackBlocks(url: url)
-                    if textLength(recovered) > textLength(best) { best = recovered }
+                    if !recovered.isEmpty { candidates.append(recovered) }
                 }
             } else if best.isEmpty {
                 throw Failure.noLink
             }
         }
+        best = HTMLText.bestCandidate(candidates, feedText: feedText) ?? []
         let length = textLength(best)
         // A video page (Reuters wire video on The Globe and Mail, for
         // one) has nothing to extract but its caption, which the feed
@@ -193,8 +200,14 @@ enum FullTextService {
             }
             return FullText(blocks: blocks, videoURL: videoURL)
         }
-        guard length >= 200 else { throw (directError as? Failure) ?? Failure.noArticle }
-        guard length > feedText.count else { throw Failure.notLonger }
+        guard isAcceptable(best, feedText: feedText) else { throw (directError as? Failure) ?? Failure.noArticle }
+        // The feed already carrying the whole story is only a loss when
+        // the winner does not outscore the feed itself: a complete short
+        // story can be shorter than its own teaser-wrapped feed body.
+        let feedBlocks = HTMLText.blocks(fromPlainText: feedText)
+        guard length > feedText.count
+                || HTMLText.candidateScore(best, feedText: feedText) > HTMLText.candidateScore(feedBlocks, feedText: feedText)
+        else { throw Failure.notLonger }
         return FullText(blocks: best)
     }
 
@@ -260,6 +273,12 @@ enum FullTextService {
 
     private static func textLength(_ blocks: [ReaderBlock]) -> Int {
         blocks.reduce(0) { $0 + $1.text.count }
+    }
+
+    /// A candidate worth showing: the old 200-character bar, or a
+    /// complete short story by HTMLText.isCompleteCandidate (issue #61).
+    private static func isAcceptable(_ blocks: [ReaderBlock], feedText: String) -> Bool {
+        textLength(blocks) >= 200 || HTMLText.isCompleteCandidate(blocks, feedText: feedText)
     }
 
     /// Miniflux "fetch original content" (GET /v1/entries/{id}/fetch-content).

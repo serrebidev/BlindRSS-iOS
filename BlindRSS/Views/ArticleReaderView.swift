@@ -89,24 +89,7 @@ struct ArticleReaderView: View {
 
                 HStack(spacing: 12) {
                     Button {
-                        // Read the model here on the main actor; the fetch runs off it.
-                        let articleID = article.id
-                        let url = article.url
-                        Task {
-                            isFetchingFullText = true
-                            do {
-                                let fetched = try await FullTextService.fetchFullText(articleID: articleID, url: url, feedText: feedText,
-                                                                                      transcribeVideo: true)
-                                fullText = fetched.blocks
-                                FullTextCache.shared.store(fetched.blocks, for: articleID)
-                                AppleIntelligence.adoptVideo(fetched.videoURL, for: article)
-                                Announcer.announce(fetched.videoURL == nil ? "Full text loaded."
-                                                   : "This article is a video. Its transcript and a Play button are loaded.")
-                            } catch {
-                                Announcer.announce(error.localizedDescription)
-                            }
-                            isFetchingFullText = false
-                        }
+                        Task { await loadFullText(feedText: feedText) }
                     } label: {
                         Label(isFetchingFullText ? "Fetching" : "Fetch Full Text", systemImage: "doc.text.magnifyingglass")
                     }
@@ -300,6 +283,13 @@ struct ArticleReaderView: View {
             if fullText == nil, let cached = FullTextCache.shared.blocks(for: article.id) {
                 fullText = cached
             }
+            // Otherwise start the fetch right away: the feed body stays
+            // on screen the whole time (bodyBlocks falls back to the
+            // feed blocks until fullText is set), so the reader is never
+            // blank or blocked while the full text loads (issue #61).
+            if fullText == nil {
+                await loadFullText(feedText: textMemo.feedText, announceFailure: false)
+            }
         }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -310,6 +300,30 @@ struct ArticleReaderView: View {
                 }
             }
         }
+    }
+
+    /// Fetches the full text (the Fetch Full Text button and the
+    /// automatic load on open share this). The model values are read
+    /// here on the main actor; the fetch itself runs off it. Failures of
+    /// the automatic load stay silent - the feed body is already on
+    /// screen - while a button press reports them.
+    private func loadFullText(feedText: String, announceFailure: Bool = true) async {
+        guard !isFetchingFullText else { return }
+        let articleID = article.id
+        let url = article.url
+        isFetchingFullText = true
+        do {
+            let fetched = try await FullTextService.fetchFullText(articleID: articleID, url: url, feedText: feedText,
+                                                                  transcribeVideo: true)
+            fullText = fetched.blocks
+            FullTextCache.shared.store(fetched.blocks, for: articleID)
+            AppleIntelligence.adoptVideo(fetched.videoURL, for: article)
+            Announcer.announce(fetched.videoURL == nil ? "Full text loaded."
+                               : "This article is a video. Its transcript and a Play button are loaded.")
+        } catch {
+            if announceFailure { Announcer.announce(error.localizedDescription) }
+        }
+        isFetchingFullText = false
     }
 
     /// Translates the visible blocks into the device's preferred

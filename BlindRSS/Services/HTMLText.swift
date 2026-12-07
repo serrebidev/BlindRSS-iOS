@@ -315,11 +315,87 @@ extension HTMLText {
         // a script shell or a teaser as the visible page and keep the
         // whole story only in the structured data.
         if let embedded = jsonLDBlocks(fromPage: html) {
-            let embeddedLength = embedded.reduce(0) { $0 + $1.text.count }
-            let bestLength = best.reduce(0) { $0 + $1.text.count }
-            if embeddedLength > bestLength { best = SiteRules.cleaned(embedded, host: host) }
+            // Scored, not longer-wins (issue #61): a clutter-heavy generic
+            // extraction must not beat the publisher's own complete copy
+            // just by containing more characters.
+            if candidateScore(embedded, feedText: "") > candidateScore(best, feedText: "") {
+                best = SiteRules.cleaned(embedded, host: host)
+            }
         }
         return stripAndroidAuthorityPromo(best)
+    }
+
+
+    // MARK: Candidate selection (issue #61)
+
+    /// Characters that end a sentence, for completeness checks.
+    static let sentenceEnders: Set<Character> = [".", "!", "?", "\u{2026}", "\u{201D}", "\"", ":"]
+
+    /// Significant words of a text: lowercased alphanumeric tokens of
+    /// three or more characters, for story-overlap comparisons.
+    static func wordSet(_ text: String) -> Set<String> {
+        Set(text.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { $0.count >= 3 })
+    }
+
+    /// A block that is page furniture, not story: photo credits, calls to
+    /// action, subscribe nags, and the promo handled in issue #60.
+    static func isClutterBlock(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespaces).lowercased()
+        if isAndroidAuthorityPromo(text) { return true }
+        for prefix in ["credit:", "photo:", "photograph:", "image:", "read more", "advertisement"] where t.hasPrefix(prefix) { return true }
+        for needle in ["subscribe to our newsletter", "sign up for our newsletter", "click here to subscribe"] where t.contains(needle) { return true }
+        return false
+    }
+
+    /// Whether these blocks read as a whole story, however short: enough
+    /// text to be a story at all, most prose blocks ending a sentence, and
+    /// (when the feed text is known) most of the feed's words present, so
+    /// the candidate is the same story the feed carried. This is what lets
+    /// a complete story under 200 characters be accepted (issue #61).
+    static func isCompleteCandidate(_ blocks: [ReaderBlock], feedText: String) -> Bool {
+        let prose = blocks.filter { !$0.isHeading }
+        let total = blocks.reduce(0) { $0 + $1.text.count }
+        guard total >= 40, !prose.isEmpty else { return false }
+        let ended = prose.filter { block in block.text.last.map { Self.sentenceEnders.contains($0) } ?? false }.count
+        guard Double(ended) * 5 >= Double(prose.count) * 3 else { return false }
+        let feedWords = wordSet(feedText)
+        if !feedWords.isEmpty {
+            let candidateWords = wordSet(blocks.map(\.text).joined(separator: " "))
+            guard Double(feedWords.intersection(candidateWords).count) * 2 >= Double(feedWords.count) else { return false }
+        }
+        return true
+    }
+
+    /// Scores a full-text candidate by story overlap with the feed,
+    /// completeness, and clutter - never by raw character count alone
+    /// (issue #61). Length helps, but it is capped, so a long partial
+    /// candidate full of furniture cannot outscore a shorter complete
+    /// story just by being long.
+    static func candidateScore(_ blocks: [ReaderBlock], feedText: String) -> Double {
+        guard !blocks.isEmpty else { return -1 }
+        let text = blocks.map(\.text).joined(separator: "\n")
+        var score = Double(min(text.count, 1500)) / 15.0
+        let prose = blocks.filter { !$0.isHeading }
+        if !prose.isEmpty {
+            let ended = prose.filter { block in block.text.last.map { Self.sentenceEnders.contains($0) } ?? false }.count
+            score += Double(ended) / Double(prose.count) * 40
+        }
+        let feedWords = wordSet(feedText)
+        if !feedWords.isEmpty {
+            let candidateWords = wordSet(text)
+            score += Double(feedWords.intersection(candidateWords).count) / Double(feedWords.count) * 60
+        }
+        let clutter = blocks.filter { isClutterBlock($0.text) }.count
+        if clutter > 0 {
+            score -= Double(clutter) / Double(blocks.count) * 80 + Double(clutter) * 5
+        }
+        return score
+    }
+
+    /// The best of several candidates, by candidateScore.
+    static func bestCandidate(_ candidates: [[ReaderBlock]], feedText: String) -> [ReaderBlock]? {
+        candidates.max { candidateScore($0, feedText: feedText) < candidateScore($1, feedText: feedText) }
     }
 
     /// The article as the publisher embedded it: a JSON-LD block's
@@ -353,13 +429,13 @@ extension HTMLText {
             let length = blocks.reduce(0) { $0 + $1.text.count }
             if length > bestLength { best = blocks; bestLength = length }
         }
-        return bestLength >= 200 ? best : nil
+        return bestLength >= 200 || isCompleteCandidate(best, feedText: "") ? best : nil
     }
 
     private static func collectJSONLDText(_ value: Any, into out: inout [String]) {
         if let dict = value as? [String: Any] {
             for (key, field) in dict {
-                if key == "articleBody" || key == "text", let text = field as? String, text.count >= 200 {
+                if key == "articleBody" || key == "text", let text = field as? String, text.count >= 40 {
                     out.append(text)
                 } else {
                     collectJSONLDText(field, into: &out)

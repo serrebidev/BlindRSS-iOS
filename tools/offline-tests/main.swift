@@ -51,5 +51,39 @@ check("60 text strip is host-scoped",
 check("60 lone heading kept",
       HTMLText.plainText(from: "<p>Don’t want to miss the best from Android Authority?</p>").contains("want to miss the best"))
 
+
+// MARK: Issue #61 - candidate selection by completeness, not length
+
+let ferryFeed = "The harbour ferry will return to full service next month, the transit authority confirmed on Monday."
+let partialBlocks = HTMLText.articleBlocks(fromPage: fixture("miniflux_partial.html"), url: "https://example.com/ferry")
+let fullBlocks = HTMLText.articleBlocks(fromPage: fixture("publisher_full.html"), url: "https://example.com/ferry")
+let partialLength = partialBlocks.reduce(0) { $0 + $1.text.count }
+let fullLength = fullBlocks.reduce(0) { $0 + $1.text.count }
+check("61 fixture: partial candidate is the longer one", partialLength > fullLength,
+      "partial=\(partialLength) full=\(fullLength)")
+check("61 shorter complete publisher beats longer partial Miniflux",
+      HTMLText.candidateScore(fullBlocks, feedText: ferryFeed) > HTMLText.candidateScore(partialBlocks, feedText: ferryFeed),
+      "full=\(HTMLText.candidateScore(fullBlocks, feedText: ferryFeed)) partial=\(HTMLText.candidateScore(partialBlocks, feedText: ferryFeed))")
+check("61 bestCandidate picks the publisher candidate",
+      HTMLText.bestCandidate([partialBlocks, fullBlocks], feedText: ferryFeed) == fullBlocks)
+check("61 publisher candidate keeps the closing paragraph",
+      joined(fullBlocks).contains("second vessel joins the route in August"))
+
+let shortBlocks = HTMLText.articleBlocks(fromPage: fixture("short_story.html"), url: "https://example.com/bridge")
+let shortLength = shortBlocks.reduce(0) { $0 + $1.text.count }
+check("61 fixture: short story is under 200 chars", shortLength < 200 && shortLength >= 40, "len=\(shortLength)")
+check("61 complete short story is acceptable",
+      HTMLText.isCompleteCandidate(shortBlocks, feedText: "The council voted on Tuesday night."))
+check("61 truncated teaser is not complete",
+      !HTMLText.isCompleteCandidate([ReaderBlock(isHeading: false, text: "The council voted on Tuesday night and the bridge will")],
+                                    feedText: "The council voted on Tuesday night."))
+
+let jsonldBlocks = HTMLText.articleBlocks(fromPage: fixture("jsonld_only.html"), url: "https://example.com/library")
+check("61 JSON-LD-only story is extracted", joined(jsonldBlocks).contains("main library reopens on Saturday"), joined(jsonldBlocks))
+check("61 JSON-LD-only story is complete despite <200 chars",
+      HTMLText.isCompleteCandidate(jsonldBlocks, feedText: "The main library reopens on Saturday."))
+check("61 JSON-LD candidate beats the script-shell page clutter",
+      HTMLText.candidateScore(jsonldBlocks, feedText: "") > 0)
+
 print(failures == 0 ? "ALL PASS" : "\(failures) FAILURES")
 exit(failures == 0 ? 0 : 1)
