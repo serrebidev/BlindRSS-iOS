@@ -238,17 +238,180 @@ extension HTMLText {
     /// menus, footers, and cookie banners.
     static func articleBlocks(fromPage html: String, url: String = "") -> [ReaderBlock] {
         let host = URL(string: url)?.host?.lowercased() ?? ""
-        let root = DOMNode.parse(html, prune: SiteRules.pruner(host: host))
+        let rule = FTRRuleStore.rules(for: host)
+        let root = DOMNode.parse(html, prune: SiteRules.pruner(host: host, rule: rule))
         if SiteRules.matches(host, "theregister.com") || SiteRules.matches(host, "theregister.co.uk"),
            let story = SiteRules.registerBlocks(root) {
             return story
         }
-        return SiteRules.cleaned(scoredBlocks(root), host: host)
+        let generic = SiteRules.cleaned(scoredBlocks(root), host: host)
+        var best = generic
+        // A fivefilters body rule names the article container directly.
+        // It wins when it recovers a real article at least a quarter
+        // of the generic extraction's length: the generic's classic
+        // failures are a longer comments section, and its sibling
+        // append inflating its total with neighbouring containers —
+        // often including the very container the rule names — while a
+        // rule matching some short wrong node can still never take
+        // the article away.
+        if let rule, !rule.body.isEmpty {
+            let genericLength = generic.reduce(0) { $0 + $1.text.count }
+            for pattern in rule.body {
+                var blocks: [ReaderBlock] = []
+                for node in FTREngine.matches(root, pattern) {
+                    node.emitBlocks(into: &blocks, isRoot: true)
+                }
+                let ruled = SiteRules.cleaned(blocks, host: host)
+                let ruledLength = ruled.reduce(0) { $0 + $1.text.count }
+                if ruledLength >= 200, genericLength < 200 || ruledLength * 4 >= genericLength {
+                    best = ruled
+                    break
+                }
+            }
+        }
+        // The publisher's own embedded copy of the article (JSON-LD
+        // articleBody) beats either when it is longer: many CMSs serve
+        // a script shell or a teaser as the visible page and keep the
+        // whole story only in the structured data.
+        if let embedded = jsonLDBlocks(fromPage: html) {
+            let embeddedLength = embedded.reduce(0) { $0 + $1.text.count }
+            let bestLength = best.reduce(0) { $0 + $1.text.count }
+            if embeddedLength > bestLength { best = SiteRules.cleaned(embedded, host: host) }
+        }
+        return best
+    }
+
+    /// The article as the publisher embedded it: a JSON-LD block's
+    /// articleBody (or text) field. Desktop BlindRSS reads the same
+    /// fields (core/article_extractor.py _extract_json_ld_text); the
+    /// longest candidate wins there too. The DOM parser skips script
+    /// contents, so the blocks are found by scanning the raw page.
+    static func jsonLDBlocks(fromPage html: String) -> [ReaderBlock]? {
+        var candidates: [String] = []
+        // Search the original string case-insensitively: indices from
+        // a lowercased copy do not line up in the original when
+        // lowercasing changes length (U+0130 İ becomes two characters),
+        // so a page whose title holds such a character lost every block.
+        var search = html.startIndex
+        while let tagStart = html.range(of: "<script", options: .caseInsensitive, range: search..<html.endIndex) {
+            guard let tagEnd = html.range(of: ">", range: tagStart.upperBound..<html.endIndex) else { break }
+            let tag = html[tagStart.lowerBound..<tagEnd.upperBound]
+            search = tagEnd.upperBound
+            guard tag.lowercased().contains("ld+json") else { continue }
+            guard let close = html.range(of: "</script", options: .caseInsensitive, range: tagEnd.upperBound..<html.endIndex) else { break }
+            let raw = String(html[tagEnd.upperBound..<close.lowerBound])
+            search = close.upperBound
+            guard let data = raw.data(using: .utf8),
+                  let json = try? JSONSerialization.jsonObject(with: data) else { continue }
+            collectJSONLDText(json, into: &candidates)
+        }
+        var best: [ReaderBlock] = []
+        var bestLength = 0
+        for candidate in candidates {
+            let blocks = jsonLDBlocks(fromCandidate: candidate)
+            let length = blocks.reduce(0) { $0 + $1.text.count }
+            if length > bestLength { best = blocks; bestLength = length }
+        }
+        return bestLength >= 200 ? best : nil
+    }
+
+    private static func collectJSONLDText(_ value: Any, into out: inout [String]) {
+        if let dict = value as? [String: Any] {
+            for (key, field) in dict {
+                if key == "articleBody" || key == "text", let text = field as? String, text.count >= 200 {
+                    out.append(text)
+                } else {
+                    collectJSONLDText(field, into: &out)
+                }
+            }
+        } else if let list = value as? [Any] {
+            for item in list { collectJSONLDText(item, into: &out) }
+        }
+    }
+
+    private static func jsonLDBlocks(fromCandidate candidate: String) -> [ReaderBlock] {
+        var text = candidate
+        // Entity-escaped markup (a Nuxt-based CMS writes &lt;p&gt;):
+        // unescaped once, it is ordinary markup; left escaped, the tags
+        // would be read aloud as text. Several escaped block closers
+        // are required, so prose mentioning one stays prose.
+        if text.range(of: "<[a-z]", options: .regularExpression) == nil,
+           text.components(separatedBy: "&lt;/").count >= 4 {
+            text = HTMLText.decodeEntities(text)
+        }
+        if text.range(of: "<[a-z]", options: .regularExpression) != nil {
+            let root = DOMNode.parse(text)
+            var blocks: [ReaderBlock] = []
+            root.emitBlocks(into: &blocks, isRoot: true)
+            return blocks
+        }
+        return HTMLText.blocks(fromPlainText: HTMLText.decodeEntities(text))
+    }
+
+    /// The page's AMP version, when it advertises one: the same story
+    /// in far simpler markup, which rescues pages whose article only
+    /// exists after scripts run.
+    static func ampURL(fromPage html: String, base: String) -> URL? {
+        guard let baseURL = URL(string: base) else { return nil }
+        // Case-insensitive search on the original string, for the same
+        // reason as jsonLDBlocks: lowercased-copy indices do not slice
+        // the original when lowercasing changes length.
+        var search = html.startIndex
+        while let tagStart = html.range(of: "<link", options: .caseInsensitive, range: search..<html.endIndex) {
+            guard let tagEnd = html.range(of: ">", range: tagStart.upperBound..<html.endIndex) else { break }
+            let tag = String(html[tagStart.lowerBound..<tagEnd.upperBound])
+            search = tagEnd.upperBound
+            guard tag.lowercased().contains("amphtml") else { continue }
+            for pattern in ["href\\s*=\\s*\"([^\"]*)\"", "href\\s*=\\s*'([^']*)'"] {
+                if let match = tag.range(of: pattern, options: .regularExpression) {
+                    let value = tag[match]
+                    if let first = value.firstIndex(of: "\"") ?? value.firstIndex(of: "'"),
+                       let last = value.lastIndex(of: "\"") ?? value.lastIndex(of: "'"), last > first {
+                        let href = String(value[value.index(after: first)..<last])
+                        if let url = URL(string: HTMLText.decodeEntities(href), relativeTo: baseURL)?.absoluteURL,
+                           url != baseURL {
+                            return url
+                        }
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    /// The single-page (print / view-all) version a fivefilters
+    /// single_page_link rule names for this page's host, if present.
+    static func singlePageURL(fromPage html: String, pageURL: String) -> URL? {
+        guard let host = URL(string: pageURL)?.host?.lowercased(),
+              let rule = FTRRuleStore.rules(for: host) else { return nil }
+        return ruleLink(fromPage: html, pageURL: pageURL, patterns: rule.singlePageLink)
+    }
+
+    /// The continuation page a fivefilters next_page_link rule names.
+    static func nextPageURL(fromPage html: String, pageURL: String) -> URL? {
+        guard let host = URL(string: pageURL)?.host?.lowercased(),
+              let rule = FTRRuleStore.rules(for: host) else { return nil }
+        return ruleLink(fromPage: html, pageURL: pageURL, patterns: rule.nextPageLink)
+    }
+
+    private static func ruleLink(fromPage html: String, pageURL: String, patterns: [String]) -> URL? {
+        guard !patterns.isEmpty, let base = URL(string: pageURL) else { return nil }
+        let root = DOMNode.parse(html)
+        for pattern in patterns {
+            for node in FTREngine.matches(root, pattern) {
+                if let href = node.attribute("href"), !href.isEmpty,
+                   let url = URL(string: HTMLText.decodeEntities(href), relativeTo: base)?.absoluteURL,
+                   url != base {
+                    return url
+                }
+            }
+        }
+        return nil
     }
 
     private static func scoredBlocks(_ root: DOMNode) -> [ReaderBlock] {
         var candidates: [DOMNode] = []
-        root.collect(into: &candidates) { ["article", "main", "div", "section"].contains($0.tag) }
+        root.collect(into: &candidates) { ["article", "main", "div", "section", "td"].contains($0.tag) }
         var best: DOMNode?
         var bestScore = 0.0
         for node in candidates where node.paragraphScore > 0 {
@@ -305,6 +468,15 @@ extension HTMLText {
     fileprivate static let inlineJunkPattern = "related|comment|share|social|advert|promo|cookie|popup|newsletter|subscribe"
 }
 
+/// Consent-wall frameworks, by the marker their overlay containers
+/// carry in class or id. The wall's legal text otherwise competes with
+/// the article on length, and its buttons on link density.
+private enum ConsentWalls {
+    static let markers = ["onetrust", "qc-cmp", "sp_message", "didomi", "trustarc", "evidon",
+                          "gdpr-consent", "consent-modal", "consent-overlay",
+                          "cookie-consent", "cookie-banner", "consent-banner"]
+}
+
 /// Desktop site rules (core/article_extractor.py, core/utils.py
 /// strip_css_quizzes): page furniture that scoring cannot tell from prose.
 private enum SiteRules {
@@ -324,12 +496,33 @@ private enum SiteRules {
     }
 
     /// Subtrees removed before scoring.
-    static func pruner(host: String) -> (DOMNode) -> Bool {
+    static func pruner(host: String, rule: FTRRule?) -> (DOMNode) -> Bool {
         var sections: [String] = []
         if matches(host, "rebelnews.com") { sections.append("posts-profile") }
         if matches(host, "thepostmillennial.com") { sections.append("contributions-container") }
         let sky = matches(host, "news.sky.com")
+        let strips = rule?.strip ?? []
+        let stripTokens = rule?.stripIDOrClass ?? []
         return { node in
+            // Consent walls (OneTrust, Sourcepoint, Didomi and friends):
+            // a wall of legal text and buttons over the article, in a
+            // container named for the framework. Only plain containers
+            // are pruned, never the elements that can hold an article.
+            if ["div", "section", "aside"].contains(node.tag),
+               ConsentWalls.markers.contains(where: { node.attributes.contains($0) }) {
+                return true
+            }
+            // fivefilters strip rules for this host.
+            if !stripTokens.isEmpty,
+               stripTokens.contains(where: { token in
+                   (node.attribute("class")?.contains(token) ?? false)
+                       || (node.attribute("id")?.contains(token) ?? false)
+               }) {
+                return true
+            }
+            if !strips.isEmpty, strips.contains(where: { FTREngine.nodeMatches(node, $0) }) {
+                return true
+            }
             // CSS-only quizzes (How-To Geek div.vq): one container holding
             // three or more radio groups. Fewer are polls, ratings or tabs.
             if node.radioNames.count >= 3, !quizWrappers.contains(node.tag),
@@ -428,6 +621,345 @@ private enum SiteRules {
     }
 }
 
+/// The fivefilters site-config XPath subset: descendant (//) and
+/// child (/) steps of a tag name or *, with predicates built from
+/// @attr equality and existence, contains(), starts-with(), the
+/// class-token idiom contains(concat(' ',normalize-space(@class),' '),
+/// ' token '), contains(., 'text'), not(), and/or, a nested .//
+/// existence test, unions with |, and a positional [n]. That covers
+/// the overwhelming majority of body, strip and link patterns in
+/// fivefilters/ftr-site-config. A pattern outside the subset compiles
+/// to nothing and is skipped, never fatal and never half-matched.
+enum FTREngine {
+    struct Pattern {
+        var steps: [Step] = []
+        /// The [n] after a parenthesised union, (//a | //b)[n]: the nth
+        /// node of the whole match set, in document order. A [n] on a
+        /// step lives on that step instead (see Step.positional).
+        var positional: Int?
+    }
+
+    struct Step {
+        var tag: String
+        var childAxis: Bool
+        var predicates: [Predicate] = []
+        /// A bare [n] on this step: the node must be the nth sibling
+        /// element matching this step's tag and predicates, counting
+        /// only element siblings (XPath position, not document order).
+        var positional: Int?
+    }
+
+    indirect enum Predicate {
+        case equals(String, String)
+        case notEquals(String, String)
+        case contains(String, String)
+        case startsWith(String, String)
+        case token(String, String)
+        case exists(String)
+        case textContains(String)
+        case textEquals(String)
+        case not(Predicate)
+        case any([Predicate])
+        case all([Predicate])
+        case nested(Pattern)
+    }
+
+    /// All elements matching the pattern, in document order.
+    fileprivate static func matches(_ root: DOMNode, _ pattern: String) -> [DOMNode] {
+        var out: [DOMNode] = []
+        for compiled in compile(pattern) {
+            var nodes: [DOMNode] = []
+            root.collect(into: &nodes) { nodeMatches($0, compiled) }
+            if let position = compiled.positional, position >= 1, nodes.count >= position {
+                nodes = [nodes[position - 1]]
+            }
+            out += nodes
+        }
+        return out
+    }
+
+    /// Whether this one element is a match (used for strip rules,
+    /// evaluated while pruning, where the ancestor chain is complete).
+    fileprivate static func nodeMatches(_ node: DOMNode, _ pattern: String) -> Bool {
+        compile(pattern).contains { nodeMatches(node, $0) }
+    }
+
+    fileprivate static func nodeMatches(_ node: DOMNode, _ compiled: Pattern) -> Bool {
+        !compiled.steps.isEmpty && matchesPath(node, compiled.steps, compiled.steps.count - 1)
+    }
+
+    private static func matchesPath(_ node: DOMNode, _ steps: [Step], _ index: Int) -> Bool {
+        guard stepMatches(node, steps[index]) else { return false }
+        if let position = steps[index].positional, position >= 1,
+           !isNthSibling(node, step: steps[index], position: position) {
+            return false
+        }
+        if index == 0 { return true }
+        if steps[index].childAxis {
+            return node.parent.map { matchesPath($0, steps, index - 1) } ?? false
+        }
+        var ancestor = node.parent
+        while let current = ancestor {
+            if matchesPath(current, steps, index - 1) { return true }
+            ancestor = current.parent
+        }
+        return false
+    }
+
+    /// Whether this node is the nth element sibling matching the
+    /// step, counting element siblings only, in document order.
+    private static func isNthSibling(_ node: DOMNode, step: Step, position: Int) -> Bool {
+        guard let parent = node.parent else { return false }
+        var seen = 0
+        for case .node(let sibling) in parent.children {
+            guard stepMatches(sibling, step) else { continue }
+            seen += 1
+            if sibling === node { return seen == position }
+        }
+        return false
+    }
+
+    private static func stepMatches(_ node: DOMNode, _ step: Step) -> Bool {
+        if step.tag != "*", node.tag != step.tag { return false }
+        return step.predicates.allSatisfy { evaluate($0, node) }
+    }
+
+    private static func evaluate(_ predicate: Predicate, _ node: DOMNode) -> Bool {
+        switch predicate {
+        case .equals(let attr, let value): return node.attribute(attr) == value
+        case .notEquals(let attr, let value): return node.attribute(attr) != value
+        case .contains(let attr, let value): return node.attribute(attr)?.contains(value) ?? false
+        case .startsWith(let attr, let value): return node.attribute(attr)?.hasPrefix(value) ?? false
+        case .token(let attr, let value):
+            return node.attribute(attr)?.split(whereSeparator: \.isWhitespace).contains { String($0) == value } ?? false
+        case .exists(let attr): return node.attribute(attr) != nil
+        case .textContains(let value): return node.text.contains(value)
+        case .textEquals(let value): return node.text == value
+        case .not(let inner): return !evaluate(inner, node)
+        case .any(let parts): return parts.contains { evaluate($0, node) }
+        case .all(let parts): return parts.allSatisfy { evaluate($0, node) }
+        case .nested(let pattern):
+            guard !pattern.steps.isEmpty else { return false }
+            var found: [DOMNode] = []
+            node.collect(into: &found) { matchesPath($0, pattern.steps, pattern.steps.count - 1) }
+            return !found.isEmpty
+        }
+    }
+
+    // MARK: - Parsing
+
+    static func compile(_ pattern: String) -> [Pattern] {
+        splitTopLevel(pattern, separator: "|").compactMap { compileOne($0) }
+    }
+
+    private static func compileOne(_ raw: String) -> Pattern? {
+        var text = raw.trimmingCharacters(in: .whitespaces)
+        // A trailing /@attr selects the attribute, not an element; the
+        // caller reads the attribute off the matched element instead.
+        if let suffix = text.range(of: "/@[A-Za-z_][A-Za-z0-9_.:-]*$", options: .regularExpression) {
+            text = String(text[..<suffix.lowerBound])
+        }
+        var positional: Int?
+        if text.hasPrefix("(") {
+            guard let close = matchingDelimiter(text, from: text.startIndex, open: "(", close: ")") else { return nil }
+            let rest = text[text.index(after: close)...].trimmingCharacters(in: .whitespaces)
+            if rest.hasPrefix("[") {
+                let digits = rest.dropFirst().prefix(while: { $0.isNumber })
+                guard rest.dropFirst(1 + digits.count).hasPrefix("]"), let value = Int(digits) else { return nil }
+                positional = value
+            } else if !rest.isEmpty { return nil }
+            text = String(text[text.index(after: text.startIndex)..<close])
+        }
+        var steps: [Step] = []
+        var index = text.startIndex
+        var childAxis = false
+        if text.hasPrefix("//") { index = text.index(index, offsetBy: 2) }
+        else if text.hasPrefix("/") { childAxis = true; index = text.index(after: index) }
+        while index < text.endIndex {
+            var tag = ""
+            while index < text.endIndex, text[index] != "[", text[index] != "/" {
+                tag.append(text[index])
+                index = text.index(after: index)
+            }
+            tag = tag.trimmingCharacters(in: .whitespaces).lowercased()
+            guard tag == "*" || (!tag.isEmpty && tag.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }) else { return nil }
+            var step = Step(tag: tag, childAxis: childAxis)
+            while index < text.endIndex, text[index] == "[" {
+                guard let close = matchingDelimiter(text, from: index, open: "[", close: "]") else { return nil }
+                let content = String(text[text.index(after: index)..<close])
+                index = text.index(after: close)
+                let trimmed = content.trimmingCharacters(in: .whitespaces)
+                if !trimmed.isEmpty, trimmed.allSatisfy(\.isNumber) {
+                    // A [n] belongs to this step: div[1] is the first
+                    // div child of its parent, not the first div in the
+                    // document. Folding it into the pattern's positional
+                    // (the old behaviour) made strip rules drop the
+                    // wider set — every ul under every direct div child
+                    // instead of the one under the first.
+                    if step.positional == nil { step.positional = Int(trimmed) }
+                    continue
+                }
+                guard let predicate = parsePredicate(content) else { return nil }
+                step.predicates.append(predicate)
+            }
+            steps.append(step)
+            if index >= text.endIndex { break }
+            if text[index...].hasPrefix("//") {
+                childAxis = false
+                index = text.index(index, offsetBy: 2)
+            } else if text[index] == "/" {
+                childAxis = true
+                index = text.index(after: index)
+            } else { return nil }
+        }
+        guard !steps.isEmpty else { return nil }
+        return Pattern(steps: steps, positional: positional)
+    }
+
+    private static func parsePredicate(_ raw: String) -> Predicate? {
+        let text = raw.trimmingCharacters(in: .whitespaces)
+        if text.hasPrefix(".//") || text.hasPrefix("./") {
+            guard let inner = compileOne(String(text.dropFirst())) else { return nil }
+            return .nested(inner)
+        }
+        let orParts = splitTopLevel(text, separator: " or ")
+        if orParts.count > 1 {
+            let parts = orParts.compactMap(parsePredicate)
+            return parts.count == orParts.count ? .any(parts) : nil
+        }
+        let andParts = splitTopLevel(text, separator: " and ")
+        if andParts.count > 1 {
+            let parts = andParts.compactMap(parsePredicate)
+            return parts.count == andParts.count ? .all(parts) : nil
+        }
+        if text.hasPrefix("not("), text.hasSuffix(")") {
+            guard let inner = parsePredicate(String(text.dropFirst(4).dropLast())) else { return nil }
+            return .not(inner)
+        }
+        if text.hasPrefix("contains("), text.hasSuffix(")") {
+            let args = splitTopLevel(String(text.dropFirst("contains(".count).dropLast()), separator: ",")
+            guard args.count == 2, let value = quotedValue(args[1]) else { return nil }
+            let target = args[0].trimmingCharacters(in: .whitespaces)
+            if target.hasPrefix("concat(") {
+                // contains(concat(' ',normalize-space(@class),' '),' token ')
+                guard let attr = normalizeSpaceAttribute(target) else { return nil }
+                return .token(attr, value.trimmingCharacters(in: .whitespaces))
+            }
+            if target == "." || target == "text()" { return .textContains(value) }
+            if target.hasPrefix("@") { return .contains(String(target.dropFirst()), value) }
+            return nil
+        }
+        if text.hasPrefix("starts-with("), text.hasSuffix(")") {
+            let args = splitTopLevel(String(text.dropFirst("starts-with(".count).dropLast()), separator: ",")
+            guard args.count == 2, let value = quotedValue(args[1]) else { return nil }
+            let target = args[0].trimmingCharacters(in: .whitespaces)
+            guard target.hasPrefix("@") else { return nil }
+            return .startsWith(String(target.dropFirst()), value)
+        }
+        if text.hasPrefix("@") {
+            let body = String(text.dropFirst())
+            if let range = body.range(of: "!=") {
+                let name = body[..<range.lowerBound].trimmingCharacters(in: .whitespaces)
+                guard let value = quotedValue(String(body[range.upperBound...])) else { return nil }
+                return .notEquals(name, value)
+            }
+            if let range = body.range(of: "=") {
+                let name = body[..<range.lowerBound].trimmingCharacters(in: .whitespaces)
+                guard let value = quotedValue(String(body[range.upperBound...])) else { return nil }
+                return .equals(name, value)
+            }
+            let name = body.trimmingCharacters(in: .whitespaces)
+            return name.isEmpty ? nil : .exists(name)
+        }
+        if text.hasPrefix(".") {
+            // [.='Image'] — the element's own text, compared whole.
+            let body = text.dropFirst().trimmingCharacters(in: .whitespaces)
+            if body.hasPrefix("="), let value = quotedValue(String(body.dropFirst())) {
+                return .textEquals(value)
+            }
+            return nil
+        }
+        // A bare path ([tbody/tr/td]) is a nested existence test with
+        // child steps, written without the leading dot.
+        if let first = text.first, first.isLetter || first == "*",
+           let inner = compileOne("/" + text) {
+            return .nested(inner)
+        }
+        return nil
+    }
+
+    /// The attribute inside normalize-space(@attr), for the
+    /// class-token concat idiom.
+    private static func normalizeSpaceAttribute(_ concat: String) -> String? {
+        guard let start = concat.range(of: "normalize-space(@"),
+              let end = concat.range(of: ")", range: start.upperBound..<concat.endIndex) else { return nil }
+        return String(concat[start.upperBound..<end.lowerBound])
+    }
+
+    /// A single- or double-quoted string's contents.
+    private static func quotedValue(_ raw: String) -> String? {
+        let text = raw.trimmingCharacters(in: .whitespaces)
+        guard let first = text.first, first == "\"" || first == "'",
+              text.count >= 2, text.last == first else { return nil }
+        return String(text.dropFirst().dropLast())
+    }
+
+    /// Splits on a separator that appears outside quotes and outside
+    /// any bracket nesting.
+    private static func splitTopLevel(_ text: String, separator: String) -> [String] {
+        let chars = Array(text)
+        let needle = Array(separator)
+        var parts: [String] = []
+        var depth = 0
+        var quote: Character?
+        var start = 0
+        var i = 0
+        while i < chars.count {
+            let char = chars[i]
+            if let active = quote {
+                if char == active { quote = nil }
+                i += 1
+                continue
+            }
+            if char == "\"" || char == "'" { quote = char; i += 1; continue }
+            if char == "(" || char == "[" { depth += 1; i += 1; continue }
+            if char == ")" || char == "]" { depth -= 1; i += 1; continue }
+            if depth == 0, i + needle.count <= chars.count, Array(chars[i..<(i + needle.count)]) == needle {
+                parts.append(String(chars[start..<i]))
+                i += needle.count
+                start = i
+                continue
+            }
+            i += 1
+        }
+        parts.append(String(chars[start...]))
+        return parts.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    /// The index of the delimiter closing the one at `from`, skipping
+    /// quoted stretches.
+    private static func matchingDelimiter(_ text: String, from: String.Index, open: Character, close: Character) -> String.Index? {
+        var depth = 0
+        var quote: Character?
+        var index = from
+        while index < text.endIndex {
+            let char = text[index]
+            if let active = quote {
+                if char == active { quote = nil }
+            } else if char == "\"" || char == "'" {
+                quote = char
+            } else if char == open {
+                depth += 1
+            } else if char == close {
+                depth -= 1
+                if depth == 0 { return index }
+            }
+            index = text.index(after: index)
+        }
+        return nil
+    }
+}
+
 /// Minimal HTML tree, just enough for article extraction without a
 /// third-party parser. Tolerates unclosed tags the way pages need: an end
 /// tag closes up to its matching open tag, a stray one is ignored.
@@ -437,6 +969,11 @@ private final class DOMNode {
     let tag: String
     /// Lowercased class and id, for the content and boilerplate patterns.
     let attributes: String
+    /// The start tag's attribute text verbatim, for the site-rule
+    /// engine: rule patterns match on any attribute (data-*, itemprop,
+    /// href), with values in their original case.
+    let rawAttributes: String
+    private var parsedAttributes: [String: String]?
     /// Set when attached during parsing; extraction walks it to reach
     /// the winning container's siblings.
     weak var parent: DOMNode?
@@ -448,12 +985,53 @@ private final class DOMNode {
     /// Distinct `name`s of radio inputs directly inside this element.
     var radioNames: Set<String> = []
 
-    init(tag: String, attributes: String) {
+    init(tag: String, attributes: String, rawAttributes: String = "") {
         self.tag = tag
         self.attributes = attributes
+        self.rawAttributes = rawAttributes
+    }
+
+    /// One attribute's value by name (the name match is
+    /// case-insensitive, the value is verbatim), or nil when absent.
+    func attribute(_ name: String) -> String? {
+        if parsedAttributes == nil { parsedAttributes = Self.parseAttributes(rawAttributes) }
+        return parsedAttributes?[name.lowercased()]
+    }
+
+    private static func parseAttributes(_ raw: String) -> [String: String] {
+        var out: [String: String] = [:]
+        let chars = Array(raw)
+        var i = 0
+        while i < chars.count {
+            while i < chars.count, chars[i].isWhitespace || chars[i] == "/" { i += 1 }
+            guard i < chars.count else { break }
+            var name = ""
+            while i < chars.count, !chars[i].isWhitespace, chars[i] != "=", chars[i] != "/", chars[i] != ">" {
+                name.append(chars[i]); i += 1
+            }
+            while i < chars.count, chars[i].isWhitespace { i += 1 }
+            var value = ""
+            if i < chars.count, chars[i] == "=" {
+                i += 1
+                while i < chars.count, chars[i].isWhitespace { i += 1 }
+                if i < chars.count, chars[i] == "\"" || chars[i] == "'" {
+                    let quote = chars[i]; i += 1
+                    while i < chars.count, chars[i] != quote { value.append(chars[i]); i += 1 }
+                    i += 1
+                } else {
+                    while i < chars.count, !chars[i].isWhitespace, chars[i] != ">" { value.append(chars[i]); i += 1 }
+                }
+            }
+            if !name.isEmpty, out[name.lowercased()] == nil { out[name.lowercased()] = value }
+        }
+        return out
     }
 
     private static let blockTags: Set<String> = ["p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote", "pre", "dd", "dt"]
+    /// Containers that hold other containers: a node containing one of
+    /// these is walked through, not read as one block of text.
+    private static let containerTags: Set<String> = ["div", "section", "article", "main", "table", "ul", "ol",
+                                                     "figure", "form", "fieldset", "td", "tr"]
     /// Subtrees that are never article text.
     private static let droppedTags: Set<String> = ["nav", "header", "footer", "aside", "button", "select", "svg",
                                                    "template", "dialog", "menu", "object", "canvas", "video", "audio", "picture"]
@@ -468,7 +1046,7 @@ private final class DOMNode {
     static func parse(_ html: String, prune: ((DOMNode) -> Bool)? = nil) -> DOMNode {
         let bytes = Array(html.utf8)
         let count = bytes.count
-        let root = DOMNode(tag: "#root", attributes: "")
+        let root = DOMNode(tag: "#root", attributes: "", rawAttributes: "")
         var stack = [root]
         var textStart = 0
         var i = 0
@@ -546,7 +1124,20 @@ private final class DOMNode {
                 if let group = radioName(raw) { stack[stack.count - 1].radioNames.insert(group) }
                 continue
             }
-            if voidTags.contains(name) { continue }
+            // Void elements carry no children and never go on the stack,
+            // but they stay in the tree with their attributes: rule
+            // patterns match on them (a single-page //link, an img
+            // strip), and dropping them made those rules dead. br and
+            // input are handled above and never reach this branch.
+            if voidTags.contains(name) {
+                let rawAttributes = String(decoding: bytes[(nameStart + name.utf8.count)..<tagEnd], as: UTF8.self)
+                let node = DOMNode(tag: name, attributes: classAndID(rawAttributes), rawAttributes: rawAttributes)
+                if !droppedTags.contains(name) {
+                    node.parent = stack[stack.count - 1]
+                    stack[stack.count - 1].children.append(.node(node))
+                }
+                continue
+            }
             let rawAttributes = String(decoding: bytes[(nameStart + name.utf8.count)..<tagEnd], as: UTF8.self)
             if closesParagraph.contains(name), stack.count > 1, stack[stack.count - 1].tag == "p" {
                 stack.removeLast()
@@ -555,7 +1146,7 @@ private final class DOMNode {
                stack[open].tag == "li" {
                 stack.removeSubrange(open...)
             }
-            let node = DOMNode(tag: name, attributes: classAndID(rawAttributes))
+            let node = DOMNode(tag: name, attributes: classAndID(rawAttributes), rawAttributes: rawAttributes)
             // Dropped subtrees are still pushed so their end tags match,
             // but never attached, so their text never counts.
             if !droppedTags.contains(name) {
@@ -644,6 +1235,21 @@ private final class DOMNode {
                 paragraphScore += Double(text.count) + Double(text.filter { $0 == "," }.count) * 10
             }
         }
+        // Paragraph-less bodies: prose held directly by a container with
+        // no block markup inside it — older CMSs, table layouts,
+        // newsletter web views, div-and-<br> writing. It scored zero and
+        // lost to any page chrome with real <p> tags. This is
+        // Readability's div-to-paragraph step, as scoring: the
+        // container's own text counts when no descendant already scored
+        // it, so the same words are never counted twice.
+        if paragraphScore == 0, !hasBlockDescendant,
+           ["div", "section", "article", "main", "td", "li", "dd", "dt", "span"].contains(tag),
+           !["p", "blockquote", "pre"].contains(parent?.tag ?? "") {
+            let text = self.text
+            if text.count >= 40 {
+                paragraphScore += Double(text.count) + Double(text.filter { $0 == "," }.count) * 10
+            }
+        }
     }
 
     func collect(into result: inout [DOMNode], where matches: (DOMNode) -> Bool) {
@@ -677,6 +1283,28 @@ private final class DOMNode {
                     lines[0] = ReaderBlock(isHeading: false, text: "Quote: " + lines[0].text)
                 }
                 blocks += lines
+            }
+            return
+        }
+        // A container holding prose directly, with no block markup and
+        // no inner container inside it (the paragraph-less bodies
+        // measure() now scores): its own text is the content, and
+        // recursing would drop it, since text children are only read
+        // out by the block branch above. Inline children (links, spans,
+        // emphasis) are part of the text, not containers.
+        if !hasBlockDescendant, !Self.blockTags.contains(tag),
+           !children.contains(where: { child in
+               if case .node(let node) = child { return Self.containerTags.contains(node.tag) }
+               return false
+           }) {
+            let text = self.text
+            if !text.isEmpty, blocks.last?.text != text, linkLength * 2 <= textLength {
+                for line in text.split(separator: "\n") {
+                    let line = String(line)
+                    if line.count >= 25 || (line.last.map { ".!?,\"\u{201D}:".contains($0) } ?? false) {
+                        blocks.append(ReaderBlock(isHeading: false, text: line))
+                    }
+                }
             }
             return
         }
