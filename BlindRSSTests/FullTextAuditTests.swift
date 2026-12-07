@@ -87,6 +87,50 @@ final class FullTextAuditTests: XCTestCase {
         XCTAssertTrue(HTMLText.isCompleteCandidate(blocks, feedText: "The main library reopens on Saturday."))
     }
 
+    // MARK: Issue #62 - structure and reader settings
+    //
+    // VoiceOver heading/paragraph navigation over these blocks is
+    // device-only and remains to be verified on hardware (no Xcode on
+    // the build Mac); these tests pin the block structure the reader
+    // navigates. The full fixture pair is asserted by the offline
+    // harness against tools/fixtures/structure.html.
+
+    private let structureHTML = """
+        <article><h2>Season results</h2>
+        <p>The season ended on Sunday with a final round of matches at the community arena in town.</p>
+        <ul><li>First item of the season list</li>
+        <li>Second item with a <a href="https://example.com/details">details link</a> inside it</li></ul>
+        <table><thead><tr><th>Team</th><th>Wins</th><th>Points</th></tr></thead>
+        <tbody><tr><td>Falcons</td><td>12</td><td>36</td></tr>
+        <tr><td>Bears</td><td>9</td><td>27</td></tr></tbody></table>
+        <p>The winners received the trophy at the ceremony. <img alt="The trophy on display" src="/trophy.png"></p></article>
+        """
+
+    func testTableRowsAndHeadersSurviveFullText() {
+        let blocks = HTMLText.articleBlocks(fromPage: structureHTML, url: "https://example.com/results")
+        XCTAssertTrue(blocks.contains { $0.isHeading && $0.text.contains("Team") && $0.text.contains("Points") })
+        XCTAssertTrue(blocks.contains { $0.text.contains("Falcons") && $0.text.contains("12") && $0.text.contains("36") })
+        XCTAssertTrue(blocks.contains { $0.text.contains("Bears") && $0.text.contains("27") })
+        XCTAssertTrue(blocks.contains { $0.isHeading && $0.text.contains("Season results") })
+    }
+
+    func testFullTextHonoursLinkAndImageSettings() {
+        let off = HTMLText.articleBlocks(fromPage: structureHTML, url: "https://example.com/results")
+            .map(\.text).joined(separator: "\n")
+        XCTAssertFalse(off.contains("example.com/details"))
+        XCTAssertFalse(off.contains("trophy on display"))
+        UserDefaults.standard.set(true, forKey: "reader.links")
+        UserDefaults.standard.set(true, forKey: "reader.altText")
+        defer {
+            UserDefaults.standard.set(false, forKey: "reader.links")
+            UserDefaults.standard.set(false, forKey: "reader.altText")
+        }
+        let on = HTMLText.articleBlocks(fromPage: structureHTML, url: "https://example.com/results")
+            .map(\.text).joined(separator: "\n")
+        XCTAssertTrue(on.contains("(https://example.com/details)"))
+        XCTAssertTrue(on.contains("[Image: The trophy on display]"))
+    }
+
     func testLonePromoHeadingIsKept() {
         XCTAssertTrue(HTMLText.plainText(from: "<p>Don’t want to miss the best from Android Authority?</p>")
             .contains("want to miss the best"))

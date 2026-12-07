@@ -559,7 +559,7 @@ extension HTMLText {
         if blocks.reduce(0, { $0 + $1.text.count }) < 200 {
             var paragraphs: [DOMNode] = []
             root.collect(into: &paragraphs) { $0.tag == "p" }
-            blocks = paragraphs.map(\.text).filter { $0.count >= 80 }
+            blocks = paragraphs.map(\.readerText).filter { $0.count >= 80 }
                 .flatMap { $0.split(separator: "\n") }.map { ReaderBlock(isHeading: false, text: String($0)) }
         }
         return blocks
@@ -1147,7 +1147,7 @@ private final class DOMNode {
     private static let blockTags: Set<String> = ["p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote", "pre", "dd", "dt"]
     /// Containers that hold other containers: a node containing one of
     /// these is walked through, not read as one block of text.
-    private static let containerTags: Set<String> = ["div", "section", "article", "main", "table", "ul", "ol",
+    private static let containerTags: Set<String> = ["div", "section", "article", "main", "table", "thead", "tbody", "tfoot", "ul", "ol",
                                                      "figure", "form", "fieldset", "td", "tr"]
     /// Subtrees that are never article text.
     private static let droppedTags: Set<String> = ["nav", "header", "footer", "aside", "button", "select", "svg",
@@ -1316,6 +1316,41 @@ private final class DOMNode {
             .joined(separator: "\n")
     }
 
+    /// Text for the reader: like `text`, but honouring the presentation
+    /// settings the feed path already applies (issue #62) - link targets
+    /// after link text when reader.links is on, and [Image: alt] when
+    /// reader.altText is on. Scoring keeps using `text`, so the settings
+    /// never change which container wins.
+    var readerText: String {
+        var parts: [String] = []
+        appendReaderText(to: &parts)
+        return HTMLText.decodeEntities(parts.joined()).split(separator: Self.lineBreak)
+            .map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+    }
+
+    private func appendReaderText(to parts: inout [String]) {
+        for child in children {
+            switch child {
+            case .text(let string): parts.append(string)
+            case .node(let node):
+                if node.tag == "img" {
+                    if HTMLText.presentationAltText, let alt = node.attribute("alt"),
+                       !alt.trimmingCharacters(in: .whitespaces).isEmpty {
+                        parts.append("[Image: \(alt)]")
+                    }
+                    continue
+                }
+                node.appendReaderText(to: &parts)
+                if node.tag == "a", HTMLText.presentationLinks,
+                   let href = node.attribute("href"), href.hasPrefix("http") {
+                    parts.append(" (\(href))")
+                }
+            }
+        }
+    }
+
     /// Stands in for <br> in parsed text: Unicode LINE SEPARATOR, so it
     /// cannot be confused with newlines in the page source.
     private static let lineBreak: Character = "\u{2028}"
@@ -1380,8 +1415,25 @@ private final class DOMNode {
     /// is read through its children instead, so nothing is read twice.
     func emitBlocks(into blocks: inout [ReaderBlock], isRoot: Bool = false) {
         if !isRoot, attributes.range(of: HTMLText.inlineJunkPattern, options: .regularExpression) != nil { return }
+        // A table row is one reader block joining its cells (issue #62):
+        // read cell by cell, the row/column association is lost, and the
+        // short-cell filter below would drop most cells ("12", "36")
+        // entirely. A row of header cells is a heading for the rotor.
+        if tag == "tr" {
+            var cells: [String] = []
+            var allHeaders = true
+            for case .node(let cell) in children where cell.tag == "td" || cell.tag == "th" {
+                let cellText = cell.readerText.replacingOccurrences(of: "\n", with: " ")
+                if !cellText.isEmpty { cells.append(cellText) }
+                if cell.tag != "th" { allHeaders = false }
+            }
+            if !cells.isEmpty {
+                blocks.append(ReaderBlock(isHeading: allHeaders, text: cells.joined(separator: " | ")))
+            }
+            return
+        }
         if Self.blockTags.contains(tag), !hasBlockDescendant {
-            let text = self.text
+            let text = self.readerText
             let isHeading = tag.count == 2 && tag.hasPrefix("h")
             guard !text.isEmpty, blocks.last?.text != text else { return }
             // Mostly-link blocks are menus and related-story headlines.
@@ -1414,7 +1466,7 @@ private final class DOMNode {
                if case .node(let node) = child { return Self.containerTags.contains(node.tag) }
                return false
            }) {
-            let text = self.text
+            let text = self.readerText
             if !text.isEmpty, blocks.last?.text != text, linkLength * 2 <= textLength {
                 for line in text.split(separator: "\n") {
                     let line = String(line)

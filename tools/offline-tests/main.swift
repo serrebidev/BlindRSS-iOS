@@ -85,5 +85,46 @@ check("61 JSON-LD-only story is complete despite <200 chars",
 check("61 JSON-LD candidate beats the script-shell page clutter",
       HTMLText.candidateScore(jsonldBlocks, feedText: "") > 0)
 
+
+// MARK: Issue #62 - structure and reader settings
+
+let structureHTML = fixture("structure.html")
+let structureBlocks = HTMLText.articleBlocks(fromPage: structureHTML, url: "https://example.com/results")
+let structureText = joined(structureBlocks)
+check("62 heading preserved as heading",
+      structureBlocks.contains { $0.isHeading && $0.text.contains("Season results") }, structureText)
+check("62 list items preserved",
+      structureText.contains("First item of the season list") && structureText.contains("Second item with a details link inside it"), structureText)
+check("62 table header row preserved as heading",
+      structureBlocks.contains { $0.isHeading && $0.text.contains("Team") && $0.text.contains("Wins") && $0.text.contains("Points") }, structureText)
+check("62 table row keeps cells together",
+      structureBlocks.contains { $0.text.contains("Falcons") && $0.text.contains("12") && $0.text.contains("36") }, structureText)
+check("62 second table row preserved",
+      structureBlocks.contains { $0.text.contains("Bears") && $0.text.contains("27") }, structureText)
+check("62 link target hidden when setting off",
+      !structureText.contains("example.com/details"), structureText)
+check("62 image description hidden when setting off",
+      !structureText.contains("trophy on display"), structureText)
+
+UserDefaults.standard.set(true, forKey: "reader.links")
+UserDefaults.standard.set(true, forKey: "reader.altText")
+let styledBlocks = HTMLText.articleBlocks(fromPage: structureHTML, url: "https://example.com/results")
+let styledText = joined(styledBlocks)
+check("62 link target shown when setting on",
+      styledText.contains("(https://example.com/details)"), styledText)
+check("62 image description shown when setting on",
+      styledText.contains("[Image: The trophy on display]"), styledText)
+UserDefaults.standard.set(false, forKey: "reader.links")
+UserDefaults.standard.set(false, forKey: "reader.altText")
+
+// The feed path applies the same two settings (pre-existing behaviour the
+// full-text path now matches).
+UserDefaults.standard.set(true, forKey: "reader.links")
+UserDefaults.standard.set(true, forKey: "reader.altText")
+let feedText = HTMLText.plainText(from: "<p>See <a href=\"https://example.com/details\">details</a>.</p><p><img alt=\"The trophy on display\" src=\"/t.png\"></p>")
+check("62 feed path settings match", feedText.contains("(https://example.com/details)") && feedText.contains("[Image: The trophy on display]"), feedText)
+UserDefaults.standard.set(false, forKey: "reader.links")
+UserDefaults.standard.set(false, forKey: "reader.altText")
+
 print(failures == 0 ? "ALL PASS" : "\(failures) FAILURES")
 exit(failures == 0 ? 0 : 1)
