@@ -52,7 +52,10 @@ final class LibraryStore {
         }
         let key = url.absoluteString
         let lookup = FetchDescriptor<Feed>(predicate: #Predicate { $0.id == key || $0.url == key })
-        let selected = category.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Empty still means "no category asked for"; anything else is
+        // stored as its canonical full path, flat names unchanged.
+        let trimmed = category.trimmingCharacters(in: .whitespacesAndNewlines)
+        let selected = trimmed.isEmpty ? "" : CategoryPath.normalized(trimmed)
         if let existing = try context.fetch(lookup).first {
             return try await reuseSubscription(existing, category: selected, in: context)
         }
@@ -84,6 +87,17 @@ final class LibraryStore {
             Announcer.announce("Already subscribed to \(feed.title).")
         }
         return feed
+    }
+
+    /// Moves a feed to a folder by full path, so either of two
+    /// same-named branches ("Tech / News", "Video / News") can be the
+    /// target. The path is normalized first; an empty or unusable one
+    /// lands in Uncategorized rather than a nameless folder.
+    @discardableResult
+    func moveFeed(_ feed: Feed, to category: String, in context: ModelContext) -> String {
+        feed.category = CategoryPath.normalized(category)
+        try? context.save()
+        return feed.category
     }
 
     func removeFeed(_ feed: Feed, in context: ModelContext) {

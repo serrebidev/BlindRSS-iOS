@@ -22,22 +22,38 @@ enum OPMLService {
         return delegate.feeds
     }
 
-    static func export(feeds: [Feed]) -> Data {
+    /// Every subscription, or only one branch when `branch` is set
+    /// (desktop Export Category to OPML: that folder and everything
+    /// under it, full hierarchy kept, so a branch file re-imports into
+    /// the same paths). Nested paths become nested outlines keyed by
+    /// full path, so "Tech / News" and "Video / News" never collapse
+    /// into one News folder; a flat category is a single outline and
+    /// Uncategorized feeds stay at the top level, as before.
+    static func export(feeds: [Feed], branch: String? = nil) -> Data {
+        let included = branch.map { branch in feeds.filter { CategoryPath.contains(branch, $0.category) } } ?? feeds
         var lines = ["<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
                      "<opml version=\"1.0\">", "<head><title>BlindRSS Subscriptions</title></head>", "<body>"]
-        for category in Set(feeds.map(\.category)).sorted() {
-            let inCategory = feeds.filter { $0.category == category }
-            if category == Category.uncategorized {
-                for feed in inCategory { lines.append(outline(for: feed, indent: "  ")) }
+        for folder in CategoryPath.folders(for: included) {
+            if folder.path == Category.uncategorized {
+                for feed in folder.feeds { lines.append(outline(for: feed, indent: "  ")) }
             } else {
-                lines.append("  <outline text=\"\(escape(category))\" title=\"\(escape(category))\">")
-                for feed in inCategory { lines.append(outline(for: feed, indent: "    ")) }
-                lines.append("  </outline>")
+                lines.append(contentsOf: outlines(for: folder, indent: "  "))
             }
         }
         lines.append("</body>")
         lines.append("</opml>")
         return Data(lines.joined(separator: "\n").utf8)
+    }
+
+    private static func outlines(for folder: CategoryFolder, indent: String) -> [String] {
+        // Only the leaf goes in the outline: the nesting itself carries
+        // the rest of the path, exactly as the desktop writer emits it.
+        let leaf = escape(CategoryPath.leaf(of: folder.path))
+        var lines = ["\(indent)<outline text=\"\(leaf)\" title=\"\(leaf)\">"]
+        for feed in folder.feeds { lines.append(outline(for: feed, indent: indent + "  ")) }
+        for child in folder.children { lines.append(contentsOf: outlines(for: child, indent: indent + "  ")) }
+        lines.append("\(indent)</outline>")
+        return lines
     }
 
     private static func outline(for feed: Feed, indent: String) -> String {
@@ -68,7 +84,10 @@ private final class OPMLDelegate: NSObject, XMLParserDelegate {
                                category: categoryStack.last ?? Category.uncategorized))
         } else {
             outlineIsFolder.append(true)
-            categoryStack.append(title)
+            // The stack holds full paths, not leaf names: a News outline
+            // inside Tech and one inside Video stay distinct folders,
+            // and a nameless outline adds no level.
+            categoryStack.append(CategoryPath.appending(title, to: categoryStack.last ?? Category.uncategorized))
         }
     }
 

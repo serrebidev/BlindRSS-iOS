@@ -123,8 +123,9 @@ final class Article {
     var isHosted: Bool { id.hasPrefix("miniflux:") || id.hasPrefix("greader:") }
 }
 
-/// Desktop table: categories (id, title). Flat in Phase 1; the desktop local
-/// provider nests categories with parent-path strings, which maps to `parent`.
+/// Desktop table: categories (id, title). Nesting needs no schema of its
+/// own: like the desktop (core/db.py), the full category path string stored
+/// on each feed is the folder identity, so `parent` stays unused.
 @Model
 final class Category {
     static let uncategorized = "Uncategorized"
@@ -138,6 +139,146 @@ final class Category {
         self.title = title
         self.parent = parent
     }
+}
+
+/// Nested category paths, matching desktop core/db.py exactly: the full
+/// path ("Podcasts / Others") is the stable identity stored in
+/// `Feed.category`, joined by " / ", so two subcategories that share a
+/// leaf name under different parents never collide. A flat provider
+/// category (Miniflux, Google Reader labels) is simply a single-segment
+/// path and behaves exactly as before; existing flat categories need no
+/// migration because the stored string does not change.
+enum CategoryPath {
+    /// Desktop CATEGORY_PATH_SEP.
+    static let separator = " / "
+
+    /// Path segments root to leaf. Empty, whitespace-only, and
+    /// Uncategorized paths have none; empty segments left by a
+    /// malformed path ("Tech /  / News") are dropped, never kept as
+    /// nameless folders.
+    static func components(_ path: String) -> [String] {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != Category.uncategorized else { return [] }
+        return trimmed.components(separatedBy: separator)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// The canonical stored identity: cleaned segments rejoined, or
+    /// Uncategorized when nothing usable remains.
+    static func normalized(_ path: String) -> String {
+        let parts = components(path)
+        return parts.isEmpty ? Category.uncategorized : parts.joined(separator: separator)
+    }
+
+    /// Last segment, for display (desktop category_display_leaf).
+    static func leaf(of path: String) -> String {
+        components(path).last ?? Category.uncategorized
+    }
+
+    /// Parent path, or nil for a top-level folder and Uncategorized.
+    static func parent(of path: String) -> String? {
+        let parts = components(path)
+        guard parts.count > 1 else { return nil }
+        return parts.dropLast().joined(separator: separator)
+    }
+
+    /// Strips the path separator out of a single leaf name so it cannot
+    /// corrupt the path encoding (desktop sanitize_category_leaf).
+    static func sanitizeLeaf(_ leaf: String) -> String {
+        leaf.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: separator, with: " - ")
+    }
+
+    /// Appends an OPML folder title to a path (desktop
+    /// _opml_append_category): a title that itself carries the separator
+    /// nests segment by segment, and an empty or Uncategorized title
+    /// leaves the path where it was instead of adding a nameless level.
+    static func appending(_ folderTitle: String, to path: String) -> String {
+        var parts = components(path)
+        for part in components(folderTitle) {
+            let leaf = sanitizeLeaf(part)
+            if !leaf.isEmpty { parts.append(leaf) }
+        }
+        return parts.isEmpty ? Category.uncategorized : parts.joined(separator: separator)
+    }
+
+    /// Whether `path` is `branch` itself or inside it, compared segment
+    /// by segment: "Tech" contains "Tech / News" but never "Technology",
+    /// and "Tech / News" never contains "Tech / Newsletter".
+    /// Uncategorized contains only uncategorized feeds.
+    static func contains(_ branch: String, _ path: String) -> Bool {
+        let branchParts = components(branch)
+        guard !branchParts.isEmpty else { return normalized(path) == Category.uncategorized }
+        let parts = components(path)
+        return parts.count >= branchParts.count && Array(parts.prefix(branchParts.count)) == branchParts
+    }
+
+    /// `path` with its `old` branch prefix replaced by `new`, or nil when
+    /// the path is outside that branch. Renaming or moving a folder
+    /// rewrites the whole branch through this, descendants included.
+    static func rewriting(_ path: String, from old: String, to new: String) -> String? {
+        guard contains(old, path) else { return nil }
+        let suffix = components(path).dropFirst(components(old).count)
+        let parts = components(new) + suffix
+        return parts.isEmpty ? Category.uncategorized : parts.joined(separator: separator)
+    }
+
+    /// The full path as VoiceOver should say it, root first, so two
+    /// folders both named News are distinguishable by ear:
+    /// "Tech, News" against "Video, News".
+    static func spoken(_ path: String) -> String {
+        let parts = components(path)
+        return parts.isEmpty ? Category.uncategorized : parts.joined(separator: ", ")
+    }
+
+    /// Every distinct path in `paths`, normalized, plus each ancestor
+    /// folder a nested path implies, sorted. A library holding only
+    /// "Tech / News" still offers "Tech" to browse, move into, or export.
+    static func allPaths(_ paths: [String]) -> [String] {
+        var set = Set<String>()
+        for path in paths {
+            let parts = components(path)
+            guard !parts.isEmpty else {
+                set.insert(Category.uncategorized)
+                continue
+            }
+            for count in 1...parts.count {
+                set.insert(parts.prefix(count).joined(separator: separator))
+            }
+        }
+        return set.sorted()
+    }
+
+    /// The folder tree over `feeds`: one node per distinct full path,
+    /// ancestors included even when they hold no feeds directly, with
+    /// Uncategorized as its own top-level folder. Same-named leaves
+    /// under different parents stay separate nodes.
+    static func folders(for feeds: [Feed]) -> [CategoryFolder] {
+        var byPath: [String: [Feed]] = [:]
+        for feed in feeds { byPath[normalized(feed.category), default: []].append(feed) }
+        let paths = allPaths(Array(byPath.keys))
+        func node(_ path: String) -> CategoryFolder {
+            CategoryFolder(path: path,
+                           children: paths.filter { parent(of: $0) == path }.map(node),
+                           feeds: byPath[path] ?? [])
+        }
+        return paths.filter { parent(of: $0) == nil }.map(node)
+    }
+}
+
+/// One folder in the category tree: its full path is its identity, its
+/// feeds are the ones filed directly in it, and its children are the
+/// folders nested one level below.
+struct CategoryFolder: Identifiable {
+    let path: String
+    var children: [CategoryFolder]
+    var feeds: [Feed]
+
+    var id: String { path }
+
+    /// Feeds in this folder and everything under it.
+    var feedCount: Int { feeds.count + children.reduce(0) { $0 + $1.feedCount } }
 }
 
 /// Desktop table: chapters (id, article_id, start, title, href)

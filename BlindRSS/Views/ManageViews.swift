@@ -542,6 +542,7 @@ struct FeedEditView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var context
     @Bindable var feed: Feed
+    @Query private var allFeeds: [Feed]
     @State private var store = LibraryStore()
     @State private var title: String = ""
     @State private var category: String = ""
@@ -567,7 +568,24 @@ struct FeedEditView: View {
                         }
                     }
                     .accessibilityHint("Restores the title published by the feed.")
-                    TextField("Category", text: $category).accessibilityLabel("Category")
+                    TextField("Category", text: $category)
+                        .accessibilityLabel("Category")
+                        .accessibilityHint("A folder name, or a nested path like Tech slash News, written Tech, space, slash, space, News.")
+                    // Every existing folder by full path, ancestors
+                    // included, so either of two folders named News can
+                    // be picked unambiguously by ear.
+                    let folderPaths = CategoryPath.allPaths(allFeeds.map(\.category))
+                    if !folderPaths.isEmpty {
+                        Menu {
+                            ForEach(folderPaths, id: \.self) { path in
+                                Button(path) { category = path }
+                                    .accessibilityLabel("Move to folder \(CategoryPath.spoken(path))")
+                            }
+                        } label: {
+                            Label("Move to Folder", systemImage: "folder")
+                        }
+                        .accessibilityHint("Lists every folder by its full path. Choosing one fills in the category; Save moves the feed.")
+                    }
                     Toggle("Notifications for This Feed", isOn: $feed.notificationsEnabled)
                         .accessibilityLabel("Notifications for This Feed")
                         .accessibilityHint("When off, new articles from this feed never raise a notification.")
@@ -603,7 +621,7 @@ struct FeedEditView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
                         if feed.title != title { feed.title = title; feed.titleIsCustom = true }
-                        feed.category = category
+                        store.moveFeed(feed, to: category, in: context)
                         try? context.save()
                         Announcer.announce("Saved \(feed.title).")
                         dismiss()

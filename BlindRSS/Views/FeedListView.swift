@@ -61,7 +61,7 @@ struct FeedListView: View {
 
     var body: some View {
         let counts = libraryCounts()
-        let feedsByCategory = Dictionary(grouping: feeds, by: \.category)
+        let folders = CategoryPath.folders(for: feeds)
         VStack(spacing: 0) {
             if isPhone {
                 // iPhone: large Add Feed and More buttons first, then the Feeds
@@ -140,7 +140,7 @@ struct FeedListView: View {
                         ForEach(browsableCategories, id: \.self) { name in
                             Label(name, systemImage: "tag")
                                 .tag(SidebarItem.category(name))
-                                .accessibilityLabel("Category: \(name)")
+                                .accessibilityLabel("Category: \(CategoryPath.spoken(name))")
                                 .accessibilityAddTraits(.isButton)
                         }
                     } header: {
@@ -149,13 +149,20 @@ struct FeedListView: View {
                     }
                 }
 
-                ForEach(feedsByCategory.keys.sorted(), id: \.self) { category in
+                // The desktop feed tree: nested folders keyed by full
+                // path, each expandable, each announced root first so
+                // two folders named News can be told apart by ear. A
+                // flat library is the same list it always was, one
+                // top-level folder per category.
+                if !folders.isEmpty {
                     Section {
-                        ForEach(feedsByCategory[category] ?? []) { feed in
-                            feedRow(feed, unread: counts.unreadByFeedID[feed.id] ?? 0)
+                        ForEach(folders) { folder in
+                            CategoryFolderView(folder: folder) { feed in
+                                AnyView(feedRow(feed, unread: counts.unreadByFeedID[feed.id] ?? 0))
+                            }
                         }
                     } header: {
-                        Text(category)
+                        Text("Folders")
                             .accessibilityAddTraits(.isHeader)
                     }
                 }
@@ -216,7 +223,9 @@ struct FeedListView: View {
             if let moved = article.movedCategory { names.insert(moved) }
             names.formUnion(article.labels)
         }
-        return names.sorted()
+        // Ancestors too: Tech is browsable even when every feed
+        // sits in Tech / News, and opening it shows the branch.
+        return CategoryPath.allPaths(Array(names))
     }
 
     /// iPad keeps the toolbar: hiding the sidebar's bar there would also
@@ -328,5 +337,38 @@ struct FeedListView: View {
 
     private func markAllRead(_ feed: Feed) {
         store.markAllRead(in: feed.articles, context: context)
+    }
+}
+
+/// One folder in the feed tree, recursive: an expandable group whose
+/// label speaks the full path ("Folder Tech, News", never a bare News
+/// that could be either branch), holding a row that opens the whole
+/// branch's articles, its subfolders, and the feeds filed directly in
+/// it. Feed rows come from the list so their actions and badges are
+/// identical at every depth.
+private struct CategoryFolderView: View {
+    let folder: CategoryFolder
+    let feedRow: (Feed) -> AnyView
+    @State private var isExpanded = true
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $isExpanded) {
+            Label("All articles in \(CategoryPath.leaf(of: folder.path))", systemImage: "doc.text")
+                .tag(SidebarItem.category(folder.path))
+                .accessibilityLabel("All articles in folder \(CategoryPath.spoken(folder.path))")
+                .accessibilityHint("Shows every article in this folder and the folders under it.")
+                .accessibilityAddTraits(.isButton)
+            ForEach(folder.children) { child in
+                CategoryFolderView(folder: child, feedRow: feedRow)
+            }
+            ForEach(folder.feeds) { feed in
+                feedRow(feed)
+            }
+        } label: {
+            Label(CategoryPath.leaf(of: folder.path), systemImage: "folder")
+                .accessibilityLabel("Folder \(CategoryPath.spoken(folder.path))")
+                .accessibilityValue(folder.feedCount == 1 ? "1 feed" : "\(folder.feedCount) feeds")
+                .accessibilityAddTraits(.isHeader)
+        }
     }
 }

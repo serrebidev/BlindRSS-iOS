@@ -688,6 +688,203 @@ final class OPMLServiceTests: XCTestCase {
         XCTAssertEqual(feeds.first { $0.title == "Swift Blog" }?.category, "Tech")
         XCTAssertEqual(feeds.first { $0.title == "Loose" }?.category, "Uncategorized")
     }
+
+    // MARK: Nested categories and OPML hierarchy (#10)
+
+    private func feed(_ title: String, _ category: String) -> Feed {
+        let url = "https://\(title.lowercased().replacingOccurrences(of: " ", with: "-")).example.com/feed"
+        return Feed(id: url, url: url, title: title, category: category)
+    }
+
+    /// The desktop identity model (core/db.py): " / " joins segments,
+    /// the full path is the identity, and a flat name is one segment.
+    func testCategoryPathIdentityMatchesDesktop() {
+        XCTAssertEqual(CategoryPath.separator, " / ")
+        XCTAssertEqual(CategoryPath.components("Tech / News"), ["Tech", "News"])
+        XCTAssertEqual(CategoryPath.components("Tech"), ["Tech"])
+        XCTAssertEqual(CategoryPath.normalized("  Tech  /  News  "), "Tech / News")
+        XCTAssertEqual(CategoryPath.normalized("Podcasts"), "Podcasts")
+        XCTAssertEqual(CategoryPath.leaf(of: "Tech / News"), "News")
+        XCTAssertEqual(CategoryPath.leaf(of: "Video / News"), "News")
+        XCTAssertNotEqual(CategoryPath.normalized("Tech / News"), CategoryPath.normalized("Video / News"))
+        XCTAssertEqual(CategoryPath.parent(of: "A / B / C"), "A / B")
+        XCTAssertNil(CategoryPath.parent(of: "Tech"))
+        XCTAssertNil(CategoryPath.parent(of: "Uncategorized"))
+        // VoiceOver hears the whole path, root first, so the two News
+        // folders are distinguishable by ear.
+        XCTAssertEqual(CategoryPath.spoken("Tech / News"), "Tech, News")
+        XCTAssertEqual(CategoryPath.spoken("Video / News"), "Video, News")
+        XCTAssertEqual(CategoryPath.spoken("Tech"), "Tech")
+        XCTAssertEqual(CategoryPath.spoken("Uncategorized"), "Uncategorized")
+    }
+
+    /// Branch membership is segment-wise, never a string prefix.
+    func testBranchContainmentIsSegmentWise() {
+        XCTAssertTrue(CategoryPath.contains("Tech", "Tech"))
+        XCTAssertTrue(CategoryPath.contains("Tech", "Tech / News / Local"))
+        XCTAssertFalse(CategoryPath.contains("Tech", "Technology"))
+        XCTAssertFalse(CategoryPath.contains("Tech / News", "Tech / Newsletter"))
+        XCTAssertFalse(CategoryPath.contains("Tech / News", "Video / News"))
+        XCTAssertFalse(CategoryPath.contains("Tech / News", "Tech"))
+        XCTAssertTrue(CategoryPath.contains("Uncategorized", "Uncategorized"))
+        XCTAssertFalse(CategoryPath.contains("Uncategorized", "Tech"))
+        XCTAssertFalse(CategoryPath.contains("Tech", "Uncategorized"))
+    }
+
+    func testMalformedAndEmptySegmentsAreSafe() {
+        XCTAssertEqual(CategoryPath.normalized(""), "Uncategorized")
+        XCTAssertEqual(CategoryPath.normalized("   "), "Uncategorized")
+        XCTAssertEqual(CategoryPath.normalized("Tech /  / News"), "Tech / News")
+        XCTAssertEqual(CategoryPath.components("Uncategorized"), [])
+        XCTAssertEqual(CategoryPath.appending("", to: "Tech"), "Tech")
+        XCTAssertEqual(CategoryPath.appending("Uncategorized", to: "Tech"), "Tech")
+        XCTAssertEqual(CategoryPath.appending("News", to: "Uncategorized"), "News")
+        // A folder title carrying the separator nests, as on the desktop.
+        XCTAssertEqual(CategoryPath.appending("News / Local", to: "Tech"), "Tech / News / Local")
+        XCTAssertEqual(CategoryPath.sanitizeLeaf("News / Local"), "News - Local")
+        // A nameless outline in a file adds no level and loses no feed.
+        let opml = """
+        <opml version="1.0"><body>
+        <outline text="Tech"><outline text=""><outline type="rss" text="Kept" xmlUrl="https://kept.example.com/feed"/></outline></outline>
+        </body></opml>
+        """
+        let parsed = OPMLService.parse(data: Data(opml.utf8))
+        XCTAssertEqual(parsed.count, 1)
+        XCTAssertEqual(parsed.first?.category, "Tech")
+    }
+
+    /// Two same-named leaves under different parents survive a full
+    /// parse, export, re-parse round trip as distinct folders.
+    func testOPMLRoundTripsSameNamedLeavesUnderDifferentParents() {
+        let opml = """
+        <opml version="1.0"><body>
+        <outline text="Tech"><outline text="News">
+        <outline type="rss" text="Tech Daily" xmlUrl="https://tech.example.com/feed"/>
+        </outline><outline type="rss" text="Tech Root" xmlUrl="https://root.example.com/feed"/></outline>
+        <outline text="Video"><outline text="News">
+        <outline type="rss" text="Video Daily" xmlUrl="https://video.example.com/feed"/>
+        </outline></outline>
+        <outline type="rss" text="Loose" xmlUrl="https://loose.example.com/feed"/>
+        </body></opml>
+        """
+        let parsed = OPMLService.parse(data: Data(opml.utf8))
+        XCTAssertEqual(parsed.first { $0.title == "Tech Daily" }?.category, "Tech / News")
+        XCTAssertEqual(parsed.first { $0.title == "Video Daily" }?.category, "Video / News")
+        XCTAssertEqual(parsed.first { $0.title == "Tech Root" }?.category, "Tech")
+        XCTAssertEqual(parsed.first { $0.title == "Loose" }?.category, "Uncategorized")
+
+        let feeds = parsed.map { Feed(id: $0.xmlURL, url: $0.xmlURL, title: $0.title, category: $0.category) }
+        let exported = OPMLService.export(feeds: feeds)
+        let reparsed = OPMLService.parse(data: exported)
+        XCTAssertEqual(reparsed.count, parsed.count)
+        for item in parsed {
+            XCTAssertEqual(reparsed.first { $0.xmlURL == item.xmlURL }?.category, item.category,
+                           "\(item.title) must re-import into \(item.category)")
+        }
+        // Both News folders are in the file, nested, not collapsed.
+        let text = String(decoding: exported, as: UTF8.self)
+        XCTAssertEqual(text.components(separatedBy: "<outline text=\"News\"").count - 1, 2)
+        XCTAssertFalse(text.contains("Tech / News"), "only leaves go in outlines; nesting carries the path")
+    }
+
+    /// Flat providers and existing flat libraries: one outline per
+    /// category, same names back, Uncategorized at the top level.
+    func testFlatCategoriesAreUnchanged() {
+        let feeds = [feed("Swift Blog", "Tech"), feed("Cast", "Podcasts"), feed("Loose", "Uncategorized")]
+        let reparsed = OPMLService.parse(data: OPMLService.export(feeds: feeds))
+        XCTAssertEqual(reparsed.first { $0.title == "Swift Blog" }?.category, "Tech")
+        XCTAssertEqual(reparsed.first { $0.title == "Cast" }?.category, "Podcasts")
+        XCTAssertEqual(reparsed.first { $0.title == "Loose" }?.category, "Uncategorized")
+        let folders = CategoryPath.folders(for: feeds)
+        XCTAssertEqual(folders.map(\.path), ["Podcasts", "Tech", "Uncategorized"])
+        XCTAssertTrue(folders.allSatisfy { $0.children.isEmpty })
+    }
+
+    /// Branch export holds that folder and everything under it, with
+    /// hierarchy, and nothing else — not the other News, not a
+    /// string-prefix neighbour.
+    func testBranchExportContainsOnlyThatBranch() {
+        let feeds = [feed("Tech Root", "Tech"), feed("Tech Daily", "Tech / News"),
+                     feed("Local", "Tech / News / Local"), feed("Video Daily", "Video / News"),
+                     feed("Neighbour", "Technology"), feed("Loose", "Uncategorized")]
+        let branch = OPMLService.parse(data: OPMLService.export(feeds: feeds, branch: "Tech"))
+        XCTAssertEqual(Set(branch.map(\.title)), ["Tech Root", "Tech Daily", "Local"])
+        XCTAssertEqual(branch.first { $0.title == "Local" }?.category, "Tech / News / Local")
+        XCTAssertEqual(branch.first { $0.title == "Tech Root" }?.category, "Tech")
+
+        let leaf = OPMLService.parse(data: OPMLService.export(feeds: feeds, branch: "Video / News"))
+        XCTAssertEqual(leaf.map(\.title), ["Video Daily"])
+        XCTAssertEqual(leaf.first?.category, "Video / News", "a branch file re-imports into the same full path")
+
+        let uncategorized = OPMLService.parse(data: OPMLService.export(feeds: feeds, branch: "Uncategorized"))
+        XCTAssertEqual(uncategorized.map(\.title), ["Loose"])
+        XCTAssertTrue(OPMLService.parse(data: OPMLService.export(feeds: feeds, branch: "Missing")).isEmpty)
+    }
+
+    /// The tree the feed list renders: ancestors implied by nested
+    /// paths, same-named leaves separate, counts over the branch.
+    func testFolderTreeKeepsBranchesDistinct() {
+        let folders = CategoryPath.folders(for: [feed("Tech Daily", "Tech / News"),
+                                                 feed("Local", "Tech / News / Local"),
+                                                 feed("Video Daily", "Video / News"),
+                                                 feed("Loose", "Uncategorized")])
+        XCTAssertEqual(folders.map(\.path), ["Tech", "Uncategorized", "Video"])
+        let tech = folders.first { $0.path == "Tech" }
+        XCTAssertEqual(tech?.feeds.count, 0, "Tech exists as an ancestor with no direct feeds")
+        XCTAssertEqual(tech?.children.map(\.path), ["Tech / News"])
+        XCTAssertEqual(tech?.children.first?.children.map(\.path), ["Tech / News / Local"])
+        XCTAssertEqual(tech?.feedCount, 2)
+        XCTAssertEqual(folders.first { $0.path == "Video" }?.children.map(\.path), ["Video / News"])
+        XCTAssertEqual(CategoryPath.allPaths(["Tech / News", "Video / News"]),
+                       ["Tech", "Tech / News", "Video", "Video / News"])
+    }
+
+    /// Renaming a folder rewrites its branch and leaves other branches,
+    /// including a same-named leaf elsewhere, alone.
+    func testRewritingABranch() {
+        XCTAssertEqual(CategoryPath.rewriting("Tech", from: "Tech", to: "Computing"), "Computing")
+        XCTAssertEqual(CategoryPath.rewriting("Tech / News / Local", from: "Tech", to: "Computing"),
+                       "Computing / News / Local")
+        XCTAssertEqual(CategoryPath.rewriting("Tech / News", from: "Tech / News", to: "Media / News"),
+                       "Media / News")
+        XCTAssertNil(CategoryPath.rewriting("Video / News", from: "Tech", to: "Computing"))
+        XCTAssertNil(CategoryPath.rewriting("Technology", from: "Tech", to: "Computing"))
+    }
+
+    /// A feed can be moved to either same-named branch, and the move is
+    /// what the store keeps.
+    @MainActor
+    func testMoveFeedToEitherBranch() throws {
+        let container = try ModelContainer(for: Feed.self, Article.self, Chapter.self,
+                                           configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let context = container.mainContext
+        let moving = feed("Wanderer", "Uncategorized")
+        context.insert(moving)
+        context.insert(feed("Tech Daily", "Tech / News"))
+        context.insert(feed("Video Daily", "Video / News"))
+        try context.save()
+
+        let store = LibraryStore()
+        XCTAssertEqual(store.moveFeed(moving, to: "Tech / News", in: context), "Tech / News")
+        XCTAssertEqual(moving.category, "Tech / News")
+        XCTAssertEqual(store.moveFeed(moving, to: "Video / News", in: context), "Video / News")
+        XCTAssertEqual(moving.category, "Video / News")
+        // Typed loosely, stored canonically; empty never makes a nameless folder.
+        XCTAssertEqual(store.moveFeed(moving, to: "  Tech  /  News ", in: context), "Tech / News")
+        XCTAssertEqual(store.moveFeed(moving, to: "  ", in: context), "Uncategorized")
+        // A flat hosted-style name moves exactly as before.
+        XCTAssertEqual(store.moveFeed(moving, to: "Podcasts", in: context), "Podcasts")
+    }
+
+    /// Titles and folder names that need escaping still round-trip.
+    func testNestedExportEscapesNames() {
+        let feeds = [Feed(id: "https://x.example.com/feed?a=1&b=2", url: "https://x.example.com/feed?a=1&b=2",
+                          title: "A & \"B\"", category: "Tech & Science / News")]
+        let reparsed = OPMLService.parse(data: OPMLService.export(feeds: feeds))
+        XCTAssertEqual(reparsed.count, 1)
+        XCTAssertEqual(reparsed.first?.category, "Tech & Science / News")
+        XCTAssertEqual(reparsed.first?.xmlURL, "https://x.example.com/feed?a=1&b=2")
+    }
 }
 
 // MARK: - 0.1.12 desktop-parity features

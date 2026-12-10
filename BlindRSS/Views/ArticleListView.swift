@@ -107,11 +107,14 @@ struct ArticleListView: View {
             } else if let categoryName {
                 // A moved article appears under its new category only;
                 // category membership is the feed's category, a rule or
-                // delete move, or a label, as on the desktop.
-                if article.hiddenFromFeed, article.movedCategory != categoryName { return false }
-                guard article.feed?.category == categoryName
-                        || article.movedCategory == categoryName
-                        || article.labels.contains(categoryName) else { return false }
+                // delete move, or a label, as on the desktop. Membership
+                // is by branch: opening Tech shows Tech / News too, while
+                // a flat category still matches only itself.
+                if article.hiddenFromFeed,
+                   !(article.movedCategory.map { CategoryPath.contains(categoryName, $0) } ?? false) { return false }
+                guard (article.feed.map { CategoryPath.contains(categoryName, $0.category) } ?? false)
+                        || (article.movedCategory.map { CategoryPath.contains(categoryName, $0) } ?? false)
+                        || article.labels.contains(where: { CategoryPath.contains(categoryName, $0) }) else { return false }
             } else {
                 if let feedID, article.feed?.id != feedID { return false }
                 if !selection.includes(article) { return false }

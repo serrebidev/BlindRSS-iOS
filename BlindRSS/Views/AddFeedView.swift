@@ -499,16 +499,22 @@ struct SavedSearchesView: View {
 
 // MARK: - Category management (desktop Categories preferences page)
 
-/// Rename or delete the categories articles are browsed under. Renaming
-/// moves feeds in the category and updates article moves and labels;
-/// deleting returns feeds to Uncategorized and un-moves articles.
+/// Rename, delete, or export the categories articles are browsed under,
+/// by full path. Renaming rewrites the whole branch; deleting returns
+/// the branch's feeds to Uncategorized; Export Branch writes just that
+/// branch to OPML with its hierarchy.
 struct CategoriesManageView: View {
     @Environment(\.modelContext) private var context
     @Query(sort: \Feed.title) private var feeds: [Feed]
     @Query private var articles: [Article]
     @State private var renaming: String?
     @State private var newName = ""
+    @State private var exportingBranch: String?
+    @State private var showingBranchExporter = false
 
+    /// Every folder by full path, ancestors included, so Tech can be
+    /// renamed, deleted, or exported as a branch even when every feed
+    /// sits in Tech / News.
     private var names: [String] {
         var set = Set<String>()
         for feed in feeds { set.insert(feed.category) }
@@ -516,20 +522,22 @@ struct CategoriesManageView: View {
             if let moved = article.movedCategory { set.insert(moved) }
             set.formUnion(article.labels)
         }
-        return set.sorted()
+        return CategoryPath.allPaths(Array(set))
     }
 
     var body: some View {
         List {
             ForEach(names, id: \.self) { name in
                 Text(name)
-                    .accessibilityLabel("Category \(name)")
+                    .accessibilityLabel("Category \(CategoryPath.spoken(name))")
                     .accessibilityHint("Shows category actions.")
                     .touchSwipeActions(edge: .trailing) {
                         Button(role: .destructive) { delete(name) } label: { Label("Delete", systemImage: "trash") }
                         Button { renaming = name; newName = name } label: { Label("Rename", systemImage: "pencil") }
+                        Button { exportingBranch = name; showingBranchExporter = true } label: { Label("Export Branch", systemImage: "square.and.arrow.up") }
                     }
                     .accessibilityAction { renaming = name; newName = name } label: { Label("Rename", systemImage: "pencil") }
+                    .accessibilityAction { exportingBranch = name; showingBranchExporter = true } label: { Label("Export Branch to OPML", systemImage: "square.and.arrow.up") }
                     .accessibilityAction { delete(name) } label: { Label("Delete Category", systemImage: "trash") }
             }
         }
@@ -539,30 +547,57 @@ struct CategoriesManageView: View {
             Button("Rename") { if let old = renaming { rename(from: old, to: newName) }; renaming = nil }
             Button("Cancel", role: .cancel) { renaming = nil }
         }
+        // Desktop Export Category to OPML: just this branch, hierarchy
+        // kept, named for the full path so two News branches do not
+        // produce the same file name.
+        .fileExporter(isPresented: $showingBranchExporter,
+                      document: OPMLDocument(data: exportingBranch.map { OPMLService.export(feeds: feeds, branch: $0) } ?? Data()),
+                      contentType: .xml,
+                      defaultFilename: branchFilename(exportingBranch)) { _ in }
     }
 
+    private func branchFilename(_ branch: String?) -> String {
+        let parts = (branch.map(CategoryPath.components) ?? [])
+            .map { $0.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-") }
+        return parts.isEmpty ? "blindrss-uncategorized" : "blindrss-" + parts.joined(separator: "-")
+    }
+
+    /// Renaming or moving a folder rewrites its whole branch, as on the
+    /// desktop: descendant feeds, article moves, and labels keep their
+    /// place under the new path. A name that already exists, or one
+    /// inside the folder being renamed, is refused rather than merged.
     private func rename(from old: String, to raw: String) {
-        let new = raw.trimmingCharacters(in: .whitespaces)
-        guard !new.isEmpty, new != old else { return }
-        for feed in feeds where feed.category == old { feed.category = new }
+        let new = CategoryPath.normalized(raw)
+        guard new != old, new != Category.uncategorized else { return }
+        guard !names.contains(new), !CategoryPath.contains(old, new) else {
+            Announcer.announce("Category \(CategoryPath.spoken(old)) was not renamed: \(CategoryPath.spoken(new)) already exists or sits inside it.")
+            return
+        }
+        for feed in feeds {
+            if let moved = CategoryPath.rewriting(feed.category, from: old, to: new) { feed.category = moved }
+        }
         for article in articles {
-            if article.movedCategory == old { article.movedCategory = new }
-            if article.labels.contains(old) {
-                article.labels = article.labels.map { $0 == old ? new : $0 }
-            }
+            if let current = article.movedCategory,
+               let moved = CategoryPath.rewriting(current, from: old, to: new) { article.movedCategory = moved }
+            article.labels = article.labels.map { CategoryPath.rewriting($0, from: old, to: new) ?? $0 }
         }
         try? context.save()
-        Announcer.announce("Category \(old) renamed to \(new).")
+        Announcer.announce("Category \(CategoryPath.spoken(old)) renamed to \(CategoryPath.spoken(new)).")
     }
 
+    /// Deleting a folder deletes the branch's categories but keeps
+    /// every feed: they return to Uncategorized, and article moves and
+    /// labels into the branch are cleared.
     private func delete(_ name: String) {
-        for feed in feeds where feed.category == name { feed.category = Category.uncategorized }
+        for feed in feeds where CategoryPath.contains(name, feed.category) { feed.category = Category.uncategorized }
         for article in articles {
-            if article.movedCategory == name { article.movedCategory = nil; article.hiddenFromFeed = false }
-            article.labels.removeAll { $0 == name }
+            if let moved = article.movedCategory, CategoryPath.contains(name, moved) {
+                article.movedCategory = nil; article.hiddenFromFeed = false
+            }
+            article.labels.removeAll { CategoryPath.contains(name, $0) }
         }
         try? context.save()
-        Announcer.announce("Category \(name) deleted.")
+        Announcer.announce("Category \(CategoryPath.spoken(name)) deleted. Its feeds are in Uncategorized.")
     }
 }
 
