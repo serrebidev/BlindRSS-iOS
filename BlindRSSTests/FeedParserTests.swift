@@ -164,6 +164,26 @@ final class HostedSyncTests: XCTestCase {
         XCTAssertEqual(HostedSync.normalizedBaseURL(" http://rss.example.com "), "http://rss.example.com")
     }
 
+    /// A credential only ever goes to a secure, pinned base (#13).
+    func testHostedCredentialBaseURL() {
+        XCTAssertEqual(HostedSync.secureBaseURL("rss.example.com"), "https://rss.example.com")
+        XCTAssertEqual(HostedSync.secureBaseURL("https://rss.example.com/miniflux/"),
+                       "https://rss.example.com/miniflux")
+        XCTAssertNil(HostedSync.secureBaseURL("http://rss.example.com"))
+        XCTAssertNil(HostedSync.secureBaseURL("https://user:secret@rss.example.com"))
+        XCTAssertNil(HostedSync.secureBaseURL(""))
+        // A stale or typed host never redirects a hosted service's token.
+        let stale = HostedConfig(kind: .inoreader, baseURL: "https://bazqux.com",
+                                 username: "", token: "t")
+        XCTAssertEqual(HostedSync.requestBaseURL(for: stale), "https://www.inoreader.com")
+        let selfHosted = HostedConfig(kind: .miniflux, baseURL: "rss.example.com",
+                                      username: "", token: "t")
+        XCTAssertEqual(HostedSync.requestBaseURL(for: selfHosted), "https://rss.example.com")
+        let clearText = HostedConfig(kind: .miniflux, baseURL: "http://rss.example.com",
+                                     username: "", token: "t")
+        XCTAssertNil(HostedSync.requestBaseURL(for: clearText))
+    }
+
     /// Hosted feeds refresh through the account, never by feed URL.
     func testHostedFeedDetection() throws {
         // SwiftData models need a live container for their type.

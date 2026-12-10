@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 import Foundation
+import Security
 import SwiftData
 
 /// Hosted providers (desktop Online Accounts and Providers). Miniflux has
@@ -32,6 +33,43 @@ enum HostedProviderKind: String, CaseIterable, Identifiable {
     }
 }
 
+/// The hosted token lives in the Keychain, never UserDefaults
+/// (BlindRSS-iOS #13). Writes report failure so callers never delete a
+/// legacy defaults value or commit metadata for a token that was not
+/// actually stored.
+enum HostedTokenStore {
+    private static let service = "org.serrebidev.BlindRSS.hosted"
+    private static let account = "hostedToken"
+
+    private static var query: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: service,
+         kSecAttrAccount as String: account]
+    }
+
+    static func read() -> String? {
+        var query = self.query
+        query[kSecReturnData as String] = true
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    @discardableResult
+    static func write(_ value: String) -> Bool {
+        SecItemDelete(query as CFDictionary)
+        guard !value.isEmpty else { return true }
+        guard let data = value.data(using: .utf8) else { return false }
+        var attributes = query
+        attributes[kSecValueData as String] = data
+        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        return SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess
+    }
+
+    static func clear() { SecItemDelete(query as CFDictionary) }
+}
+
 struct HostedConfig {
     var kind: HostedProviderKind
     var baseURL: String
@@ -42,21 +80,37 @@ struct HostedConfig {
         let defaults = UserDefaults.standard
         guard let raw = defaults.string(forKey: "hosted.kind"),
               let kind = HostedProviderKind(rawValue: raw) else { return nil }
+        var token = HostedTokenStore.read() ?? ""
+        if token.isEmpty, let legacy = defaults.string(forKey: "hosted.token"), !legacy.isEmpty {
+            // One-time migration: the defaults copy goes only after a
+            // confirmed Keychain write, so a Keychain failure can never
+            // lose a working Miniflux token.
+            token = legacy
+            if HostedTokenStore.write(legacy) {
+                defaults.removeObject(forKey: "hosted.token")
+            }
+        }
         return HostedConfig(kind: kind,
                             baseURL: defaults.string(forKey: "hosted.baseURL") ?? kind.defaultBaseURL,
                             username: defaults.string(forKey: "hosted.username") ?? "",
-                            token: defaults.string(forKey: "hosted.token") ?? "")
+                            token: token)
     }
 
-    func save() {
+    /// Token first, metadata only on a confirmed Keychain write, so the
+    /// stored account is never metadata pointing at a missing token.
+    @discardableResult
+    func save() -> Bool {
+        guard HostedTokenStore.write(token) else { return false }
         let defaults = UserDefaults.standard
         defaults.set(kind.rawValue, forKey: "hosted.kind")
         defaults.set(baseURL, forKey: "hosted.baseURL")
         defaults.set(username, forKey: "hosted.username")
-        defaults.set(token, forKey: "hosted.token")
+        defaults.removeObject(forKey: "hosted.token")
+        return true
     }
 
     static func clear() {
+        HostedTokenStore.clear()
         for key in ["hosted.kind", "hosted.baseURL", "hosted.username", "hosted.token"] {
             UserDefaults.standard.removeObject(forKey: key)
         }
@@ -260,10 +314,29 @@ final class HostedSync {
         return base
     }
 
+    /// A base URL safe to attach a credential to: HTTPS with a real host
+    /// and no embedded user name or password. An explicit http:// address
+    /// is refused instead of sending the token in clear text (#13).
+    nonisolated static func secureBaseURL(_ raw: String) -> String? {
+        let base = normalizedBaseURL(raw)
+        guard let url = URL(string: base), url.scheme == "https",
+              let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil else { return nil }
+        return base
+    }
+
+    /// Where a config's token may be sent. The hosted services are
+    /// pinned to their official HTTPS host whatever is stored or typed,
+    /// so switching providers can never send one service's token to the
+    /// previous service's host; only self-hosted Miniflux is configurable.
+    nonisolated static func requestBaseURL(for config: HostedConfig) -> String? {
+        config.kind == .miniflux ? secureBaseURL(config.baseURL) : config.kind.defaultBaseURL
+    }
+
     private func request<T: Decodable & Sendable>(config: HostedConfig, path: String, decode: T.Type,
                                                  method: String = "GET", body: [String: Any]? = nil) async throws -> T {
-        let base = Self.normalizedBaseURL(config.baseURL)
-        guard let url = URL(string: base + path), url.scheme != nil else { throw LibraryError.invalidURL }
+        guard let base = Self.requestBaseURL(for: config),
+              let url = URL(string: base + path) else { throw LibraryError.invalidURL }
         var request = URLRequest(url: url)
         request.timeoutInterval = 30
         request.httpMethod = method

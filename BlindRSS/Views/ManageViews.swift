@@ -417,6 +417,9 @@ struct ProviderSettingsView: View {
     @State private var token = ""
     @State private var isSyncing = false
     @State private var statusMessage: String?
+    /// Set while onAppear restores a saved account, so restoring its
+    /// provider does not wipe the fields being restored with it.
+    @State private var restoringSavedAccount = false
 
     var body: some View {
         Form {
@@ -425,7 +428,14 @@ struct ProviderSettingsView: View {
                     ForEach(HostedProviderKind.allCases) { Text($0.title).tag($0) }
                 }
                 .accessibilityElement(children: .contain).accessibilityLabel("Provider")
-                .onChange(of: kind) { _, new in if baseURL.isEmpty { baseURL = new.defaultBaseURL } }
+                .onChange(of: kind) { _, new in
+                    if restoringSavedAccount { restoringSavedAccount = false; return }
+                    // Provider-specific fields never carry over (#13): the
+                    // old code kept the token and only filled an empty URL,
+                    // so one service's token could be saved against the
+                    // previous service's host.
+                    baseURL = new.defaultBaseURL; username = ""; token = ""
+                }
                 TextField("Server URL", text: $baseURL).keyboardType(.URL).autocapitalization(.none)
                     .accessibilityLabel("Server URL").accessibilityHint("Required for Miniflux. Prefilled for other providers.")
                 TextField("Username", text: $username).autocapitalization(.none).accessibilityLabel("Username")
@@ -435,18 +445,29 @@ struct ProviderSettingsView: View {
 
             Section {
                 Button(isSyncing ? "Syncing, please wait" : "Save and Sync Now") {
-                    HostedConfig(kind: kind, baseURL: HostedSync.normalizedBaseURL(baseURL),
-                                 username: username, token: token.trimmingCharacters(in: .whitespacesAndNewlines)).save()
+                    let candidate = HostedConfig(
+                        kind: kind, baseURL: HostedSync.normalizedBaseURL(baseURL),
+                        username: username,
+                        token: token.trimmingCharacters(in: .whitespacesAndNewlines))
+                    guard HostedSync.requestBaseURL(for: candidate) != nil else {
+                        statusMessage = "Server URL must be an https address without a user name or password in it. Nothing was saved."
+                        Announcer.announce(statusMessage ?? "")
+                        return
+                    }
                     Task {
                         isSyncing = true
                         statusMessage = "Connecting."
                         do {
-                            if let config = HostedConfig.load() {
-                                let added = try await HostedSync().sync(config: config, in: context)
-                                statusMessage = "Sync complete. \(added) new articles."
-                            }
+                            // Validate before saving (#13): a failed login
+                            // must not overwrite a previously working
+                            // account, so the candidate syncs first and is
+                            // only committed once the provider accepts it.
+                            let added = try await HostedSync().sync(config: candidate, in: context)
+                            statusMessage = candidate.save()
+                                ? "Sync complete. \(added) new articles."
+                                : "Sync complete, but the token could not be stored in the Keychain, so the account was not saved."
                         } catch {
-                            statusMessage = "Sync failed: \(error.localizedDescription)"
+                            statusMessage = "Sync failed: \(error.localizedDescription) The previously saved account, if any, was kept."
                             Announcer.announce("Sync failed. \(error.localizedDescription)")
                         }
                         isSyncing = false
@@ -463,7 +484,8 @@ struct ProviderSettingsView: View {
                         .accessibilityLabel(statusMessage)
                 }
                 Button("Remove Account", role: .destructive) {
-                    HostedConfig.clear(); token = ""
+                    HostedConfig.clear()
+                    baseURL = kind.defaultBaseURL; username = ""; token = ""
                     Announcer.announce("Hosted account removed from this device.")
                 }
             }
@@ -471,6 +493,7 @@ struct ProviderSettingsView: View {
         .navigationTitle("Online Account")
         .onAppear {
             if let config = HostedConfig.load() {
+                restoringSavedAccount = config.kind != kind
                 kind = config.kind; baseURL = config.baseURL; username = config.username; token = config.token
             }
         }

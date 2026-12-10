@@ -304,8 +304,10 @@ enum FullTextService {
 
     /// Miniflux "fetch original content" (GET /v1/entries/{id}/fetch-content).
     private static func minifluxContent(entryID: String, config: HostedConfig) async throws -> String {
-        let base = HostedSync.normalizedBaseURL(config.baseURL)
-        guard let url = URL(string: "\(base)/v1/entries/\(entryID)/fetch-content") else { throw Failure.noLink }
+        // Same credential rule as HostedSync.request (#13): the Miniflux
+        // token only ever goes to a secure base URL.
+        guard let base = HostedSync.requestBaseURL(for: config),
+              let url = URL(string: "\(base)/v1/entries/\(entryID)/fetch-content") else { throw Failure.noLink }
         var request = URLRequest(url: url)
         request.timeoutInterval = 30
         request.setValue(config.token, forHTTPHeaderField: "X-Auth-Token")
