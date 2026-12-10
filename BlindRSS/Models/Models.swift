@@ -524,4 +524,115 @@ final class DeletedArticle {
         self.isFavorite = article.isFavorite
         self.purged = false
     }
+
+    /// Re-snapshots a reused row (the same article deleted again after a
+    /// restore, or a stale row found beside a live article), so the bin
+    /// never shows an old copy and a soft delete is always recoverable.
+    func refreshSnapshot(from article: Article) {
+        url = article.url
+        deletedAt = Date()
+        title = article.title
+        content = article.content
+        summary = article.summary
+        dateRaw = article.dateRaw
+        author = article.author
+        mediaURL = article.mediaURL
+        mediaType = article.mediaType
+        isRead = article.isRead
+        isFavorite = article.isFavorite
+        purged = false
+    }
+
+    /// Turns the row into a permanent suppression record (#9): only the
+    /// feed, the article identifier, the link, and the date stay, so
+    /// "permanently deleted" never retains the title, body, summary,
+    /// author, or media. The row itself is kept for as long as the feed
+    /// is subscribed: pruning it by age would let an item still present
+    /// upstream come back, and a stripped row is a few short strings.
+    /// Removing the feed removes its tombstones with it.
+    func markPermanentlyDeleted() {
+        purged = true
+        deletedAt = Date()
+        if (url ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { url = nil }
+        title = nil
+        content = nil
+        summary = nil
+        dateRaw = nil
+        author = nil
+        mediaURL = nil
+        mediaType = nil
+        isRead = nil
+        isFavorite = nil
+    }
+}
+
+/// One feed's deletion tombstones, indexed for a refresh (#9). Matching
+/// is always scoped to the feed the row was deleted from, so the same
+/// identifier or link in another feed is a different article and is
+/// never suppressed. Soft-deleted and permanently deleted rows suppress
+/// alike; only the bin and restore tell them apart.
+struct DeletionTombstoneIndex {
+    private let articleIDs: Set<String>
+    private let urls: Set<String>
+
+    init(rows: [DeletedArticle] = []) {
+        articleIDs = Set(rows.map(\.articleID))
+        urls = Set(rows.compactMap { Self.normalizedURL($0.url ?? "") })
+    }
+
+    /// Exact link matching apart from surrounding whitespace. Case,
+    /// tracking parameters, and trailing slashes are left alone: guessing
+    /// that two different links are one article would suppress articles
+    /// the user never deleted. A blank link matches nothing, so linkless
+    /// entries cannot suppress each other.
+    static func normalizedURL(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Links one refresh batch uses for more than one distinct article,
+    /// such as every item pointing at the site's front page. A shared
+    /// link does not identify an article, so it is never matched by
+    /// link; identifiers still match. The same article listed twice
+    /// under one identifier is not ambiguous.
+    static func ambiguousURLs(_ pairs: [(id: String, url: String)]) -> Set<String> {
+        var idsByURL: [String: Set<String>] = [:]
+        for pair in pairs {
+            guard let url = normalizedURL(pair.url) else { continue }
+            idsByURL[url, default: []].insert(pair.id)
+        }
+        return Set(idsByURL.filter { $0.value.count > 1 }.keys)
+    }
+
+    /// Identifier match: the stored article id, or a legacy bare guid.
+    func suppressesID(articleID: String, alternateID: String? = nil) -> Bool {
+        articleIDs.contains(articleID) || alternateID.map(articleIDs.contains) == true
+    }
+
+    /// Link match, for an upstream guid change under the same link.
+    /// Callers apply this only to articles not already stored, so a
+    /// tombstone blocks a re-add without freezing a live article that
+    /// happens to share the link.
+    func suppressesURL(_ raw: String, ambiguous: Set<String> = []) -> Bool {
+        guard let url = Self.normalizedURL(raw), !ambiguous.contains(url) else { return false }
+        return urls.contains(url)
+    }
+}
+
+/// Fetches tombstone indexes for the refresh paths. Local refresh asks
+/// for one feed; hosted sync loads every row once instead of fetching
+/// per feed (698 feeds on the reference Miniflux account).
+@MainActor
+enum DeletionTombstones {
+    static func index(feedID: String, in context: ModelContext) -> DeletionTombstoneIndex {
+        let rows = (try? context.fetch(FetchDescriptor<DeletedArticle>(
+            predicate: #Predicate { $0.feedID == feedID }))) ?? []
+        return DeletionTombstoneIndex(rows: rows)
+    }
+
+    static func indexesByFeedID(in context: ModelContext) -> [String: DeletionTombstoneIndex] {
+        let rows = (try? context.fetch(FetchDescriptor<DeletedArticle>())) ?? []
+        return Dictionary(grouping: rows, by: \.feedID)
+            .mapValues { DeletionTombstoneIndex(rows: $0) }
+    }
 }

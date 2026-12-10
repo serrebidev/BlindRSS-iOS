@@ -280,6 +280,7 @@ final class HostedSyncTests: XCTestCase {
     @MainActor
     func testMinifluxReadFavoriteSyncBothDirections() async throws {
         let container = try ModelContainer(for: Feed.self, Article.self, Chapter.self,
+                                           DeletedArticle.self,
                                            configurations: ModelConfiguration(isStoredInMemoryOnly: true))
         let context = container.mainContext
         let feed = Feed(id: "miniflux:1", url: "https://x.example/feed", title: "F")
@@ -394,6 +395,7 @@ final class HostedSyncTests: XCTestCase {
     @MainActor
     func testGReaderReadFavoriteSyncBothDirections() async throws {
         let container = try ModelContainer(for: Feed.self, Article.self, Chapter.self,
+                                           DeletedArticle.self,
                                            configurations: ModelConfiguration(isStoredInMemoryOnly: true))
         let context = container.mainContext
         let itemID = "tag:google.com,2005:reader/item/abc"
@@ -2269,6 +2271,398 @@ final class FakeProviderProtocol: URLProtocol {
         Self.recorded.append((request, Self.lastBody))
         let (status, body) = Self.handler?(request, Self.lastBody) ?? (Self.status, Self.body)
         let response = HTTPURLResponse(url: request.url!, statusCode: status,
+                                       httpVersion: "HTTP/1.1", headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+/// Permanent-deletion tombstones (#9): direct permanent deletion and
+/// purge from Deleted Articles keep a stripped, feed-scoped suppression
+/// record, so refresh and hosted sync never resurrect an item still
+/// present upstream, while soft-delete restore keeps working.
+final class PermanentDeletionTombstoneTests: XCTestCase {
+    private var savedDeleteBehavior: String?
+    private var hadDeleteBehavior = false
+
+    override func setUp() {
+        super.setUp()
+        hadDeleteBehavior = UserDefaults.standard.object(forKey: "deleteBehavior") != nil
+        savedDeleteBehavior = UserDefaults.standard.string(forKey: "deleteBehavior")
+    }
+
+    override func tearDown() {
+        if hadDeleteBehavior {
+            UserDefaults.standard.set(savedDeleteBehavior, forKey: "deleteBehavior")
+        } else {
+            UserDefaults.standard.removeObject(forKey: "deleteBehavior")
+        }
+        super.tearDown()
+    }
+
+    @MainActor
+    private func makeContainer() throws -> ModelContainer {
+        try ModelContainer(for: Feed.self, Article.self, Chapter.self,
+                           DeletedArticle.self, FilterRule.self,
+                           configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+    }
+
+    private func entry(_ guid: String, link: String, title: String? = nil) -> ParsedEntry {
+        ParsedEntry(guid: guid, title: title ?? "Article \(guid)", link: link,
+                    contentHTML: "<p>Body \(guid)</p>", summaryHTML: "Summary \(guid)",
+                    author: "Author \(guid)", dateRaw: "", date: nil,
+                    mediaURL: "https://example.com/\(guid).mp3",
+                    mediaType: "audio/mpeg", chapterURL: nil)
+    }
+
+    @MainActor
+    private func makeFeed(_ id: String, in context: ModelContext) -> Feed {
+        let feed = Feed(id: id, url: id, title: "Feed \(id)")
+        context.insert(feed)
+        return feed
+    }
+
+    @MainActor
+    private func rows(in context: ModelContext) throws -> [DeletedArticle] {
+        try context.fetch(FetchDescriptor<DeletedArticle>())
+    }
+
+    @MainActor
+    func testDirectPermanentDeletionStaysOutOfRefresh() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let store = LibraryStore()
+        let feed = makeFeed("https://a.example/feed", in: context)
+        let entries = [entry("one", link: "https://a.example/one"),
+                       entry("two", link: "https://a.example/two")]
+        XCTAssertEqual(store.merge(entries: entries, into: feed, in: context).added, 2)
+        try context.save()
+
+        UserDefaults.standard.set("permanent", forKey: "deleteBehavior")
+        let doomed = try XCTUnwrap(feed.articles.first { $0.id.hasSuffix(":one") })
+        store.deleteArticle(doomed, in: context)
+
+        let row = try XCTUnwrap(rows(in: context).first)
+        XCTAssertEqual(try rows(in: context).count, 1)
+        XCTAssertTrue(row.purged)
+        XCTAssertEqual(row.feedID, feed.id)
+        XCTAssertEqual(row.articleID, "\(feed.id):one")
+        XCTAssertEqual(row.url, "https://a.example/one")
+        // Permanently deleted keeps no article text or media.
+        XCTAssertNil(row.title)
+        XCTAssertNil(row.content)
+        XCTAssertNil(row.summary)
+        XCTAssertNil(row.author)
+        XCTAssertNil(row.mediaURL)
+        XCTAssertNil(row.mediaType)
+        // Hidden from the recoverable bin (the view's own predicate).
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<DeletedArticle>(
+            predicate: #Predicate { $0.purged == false })), 0)
+
+        // Same identifier upstream: not re-added, the survivor stays.
+        XCTAssertEqual(store.merge(entries: entries, into: feed, in: context).added, 0)
+        XCTAssertEqual(feed.articles.map(\.id), ["\(feed.id):two"])
+        // Guid changed upstream, same link: still the deleted article.
+        XCTAssertEqual(store.merge(entries: [entry("one-renamed", link: " https://a.example/one "),
+                                             entries[1]],
+                                   into: feed, in: context).added, 0)
+        XCTAssertEqual(feed.articles.count, 1)
+    }
+
+    @MainActor
+    func testPurgeFromBinKeepsTombstoneAndRefusesRestore() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let store = LibraryStore()
+        let feed = makeFeed("https://b.example/feed", in: context)
+        let entries = [entry("one", link: "https://b.example/one")]
+        store.merge(entries: entries, into: feed, in: context)
+        try context.save()
+
+        UserDefaults.standard.set("deleted", forKey: "deleteBehavior")
+        store.deleteArticle(try XCTUnwrap(feed.articles.first), in: context)
+        let row = try XCTUnwrap(rows(in: context).first)
+        XCTAssertFalse(row.purged)
+        XCTAssertEqual(row.title, "Article one")
+
+        store.purgeDeleted(row, in: context)
+        XCTAssertEqual(try rows(in: context).count, 1, "purge keeps the suppression record")
+        XCTAssertTrue(row.purged)
+        XCTAssertNil(row.title)
+        XCTAssertNil(row.content)
+
+        store.restoreDeleted(row, in: context)
+        XCTAssertTrue(feed.articles.isEmpty, "a purged row is never restorable")
+        XCTAssertEqual(store.merge(entries: entries, into: feed, in: context).added, 0)
+        XCTAssertTrue(feed.articles.isEmpty)
+    }
+
+    @MainActor
+    func testSoftDeleteRestoreStillWorksWithoutDuplicates() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let store = LibraryStore()
+        let feed = makeFeed("https://c.example/feed", in: context)
+        let entries = [entry("one", link: "https://c.example/one")]
+        store.merge(entries: entries, into: feed, in: context)
+        try context.save()
+
+        UserDefaults.standard.set("deleted", forKey: "deleteBehavior")
+        store.deleteArticle(try XCTUnwrap(feed.articles.first), in: context)
+        XCTAssertTrue(feed.articles.isEmpty)
+        // The bin row also suppresses refresh until it is restored.
+        XCTAssertEqual(store.merge(entries: entries, into: feed, in: context).added, 0)
+
+        store.restoreDeleted(try XCTUnwrap(rows(in: context).first), in: context)
+        XCTAssertEqual(feed.articles.map(\.title), ["Article one"])
+        XCTAssertEqual(try rows(in: context).count, 0)
+        XCTAssertEqual(store.merge(entries: entries, into: feed, in: context).added, 0)
+        XCTAssertEqual(feed.articles.count, 1)
+
+        // Deleting the restored article again reuses one row, freshly
+        // snapshotted, never a second row under the same unique id.
+        store.deleteArticle(try XCTUnwrap(feed.articles.first), in: context)
+        XCTAssertEqual(try rows(in: context).count, 1)
+        XCTAssertEqual(try rows(in: context).first?.title, "Article one")
+    }
+
+    @MainActor
+    func testTombstoneIsScopedToItsFeed() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let store = LibraryStore()
+        let first = makeFeed("https://d.example/feed", in: context)
+        let second = makeFeed("https://e.example/feed", in: context)
+        // Same guid and same link in both feeds: different articles.
+        let entries = [entry("shared", link: "https://shared.example/story")]
+        store.merge(entries: entries, into: first, in: context)
+        try context.save()
+        UserDefaults.standard.set("permanent", forKey: "deleteBehavior")
+        store.deleteArticle(try XCTUnwrap(first.articles.first), in: context)
+
+        XCTAssertEqual(store.merge(entries: entries, into: second, in: context).added, 1)
+        XCTAssertEqual(second.articles.count, 1)
+        XCTAssertEqual(store.merge(entries: entries, into: first, in: context).added, 0)
+    }
+
+    @MainActor
+    func testLinklessAndSharedLinksNeverSuppressByLink() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let store = LibraryStore()
+        let feed = makeFeed("https://f.example/feed", in: context)
+        let front = "https://f.example/"
+        store.merge(entries: [entry("linkless", link: ""),
+                              entry("x", link: front),
+                              entry("y", link: front)],
+                    into: feed, in: context)
+        try context.save()
+        UserDefaults.standard.set("permanent", forKey: "deleteBehavior")
+        store.deleteArticle(try XCTUnwrap(feed.articles.first { $0.id.hasSuffix(":linkless") }),
+                            in: context)
+        store.deleteArticle(try XCTUnwrap(feed.articles.first { $0.id.hasSuffix(":x") }),
+                            in: context)
+
+        // A new linkless article is not the deleted linkless one, and a
+        // front-page link shared by several articles identifies none of
+        // them. The deleted identifiers themselves still stay out.
+        let added = store.merge(entries: [entry("linkless", link: ""),
+                                          entry("linkless-new", link: ""),
+                                          entry("x", link: front),
+                                          entry("x-new", link: front),
+                                          entry("y", link: front)],
+                                into: feed, in: context).added
+        XCTAssertEqual(added, 2)
+        XCTAssertEqual(Set(feed.articles.map(\.id)),
+                       ["\(feed.id):linkless-new", "\(feed.id):x-new", "\(feed.id):y"])
+    }
+
+    @MainActor
+    func testLegacyBareGuidTombstoneStillMatches() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let store = LibraryStore()
+        let feed = makeFeed("https://g.example/feed", in: context)
+        context.insert(DeletedArticle(
+            feedID: feed.id,
+            article: Article(id: "legacy-guid", title: "Old", url: "", content: "")))
+        try context.save()
+        XCTAssertEqual(store.merge(entries: [entry("legacy-guid", link: "https://g.example/old"),
+                                             entry("fresh", link: "https://g.example/fresh")],
+                                   into: feed, in: context).added, 1)
+    }
+
+    @MainActor
+    func testRemovingFeedClearsItsTombstones() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let store = LibraryStore()
+        let feed = makeFeed("https://h.example/feed", in: context)
+        let entries = [entry("one", link: "https://h.example/one")]
+        store.merge(entries: entries, into: feed, in: context)
+        try context.save()
+        UserDefaults.standard.set("permanent", forKey: "deleteBehavior")
+        store.deleteArticle(try XCTUnwrap(feed.articles.first), in: context)
+        XCTAssertEqual(try rows(in: context).count, 1)
+
+        store.removeFeed(feed, in: context)
+        XCTAssertEqual(try rows(in: context).count, 0, "no orphaned tombstones")
+        // Re-subscribing starts clean.
+        let again = makeFeed("https://h.example/feed", in: context)
+        XCTAssertEqual(store.merge(entries: entries, into: again, in: context).added, 1)
+    }
+
+    /// Relaunch: the tombstone is in the on-disk store, so a brand new
+    /// container over the same file still keeps the article out.
+    @MainActor
+    func testTombstoneSurvivesRelaunch() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tombstone-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("library.store")
+        let feedID = "https://i.example/feed"
+        let entries = [entry("one", link: "https://i.example/one"),
+                       entry("two", link: "https://i.example/two")]
+
+        try withDiskContainer(url: url) { context in
+            let store = LibraryStore()
+            let feed = makeFeed(feedID, in: context)
+            store.merge(entries: entries, into: feed, in: context)
+            try context.save()
+            UserDefaults.standard.set("permanent", forKey: "deleteBehavior")
+            store.deleteArticle(try XCTUnwrap(feed.articles.first { $0.id.hasSuffix(":one") }),
+                                in: context)
+        }
+        try withDiskContainer(url: url) { context in
+            let feed = try XCTUnwrap(context.fetch(FetchDescriptor<Feed>()).first)
+            XCTAssertEqual(feed.articles.map(\.id), ["\(feedID):two"])
+            XCTAssertEqual(try rows(in: context).first?.purged, true)
+            XCTAssertEqual(LibraryStore().merge(entries: entries, into: feed,
+                                                in: context).added, 0)
+            XCTAssertEqual(feed.articles.count, 1)
+        }
+    }
+
+    @MainActor
+    private func withDiskContainer(url: URL, _ body: (ModelContext) throws -> Void) throws {
+        let container = try ModelContainer(for: Feed.self, Article.self, Chapter.self,
+                                           DeletedArticle.self, FilterRule.self,
+                                           configurations: ModelConfiguration(url: url))
+        try body(container.mainContext)
+    }
+
+    /// Hosted sync (#9): Miniflux used to ignore tombstones entirely.
+    /// Fake responses only, no account and no network.
+    @MainActor
+    func testMinifluxSyncRespectsTombstones() async throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RoutedFakeProviderProtocol.self]
+        let hosted = HostedSync(session: URLSession(configuration: configuration))
+        let config = HostedConfig(kind: .miniflux, baseURL: "https://rss.example.com",
+                                  username: "", token: "t")
+        RoutedFakeProviderProtocol.responses = [
+            "/v1/feeds": Data(#"[{"id":7,"title":"Hosted","site_url":null,"feed_url":"https://h.example/feed","category":null}]"#.utf8),
+        ]
+        func entries(_ items: [(Int, String)]) {
+            let body = items.map {
+                #"{"id":\#($0.0),"feed_id":7,"title":"Entry \#($0.0)","url":"\#($0.1)","content":"<p>x</p>","published_at":null,"author":null,"status":"unread","starred":false,"enclosures":null}"#
+            }.joined(separator: ",")
+            RoutedFakeProviderProtocol.responses["/v1/entries"] =
+                Data("{\"entries\":[\(body)]}".utf8)
+        }
+
+        entries([(70, "https://h.example/one"), (72, "https://h.example/two")])
+        let firstSync = try await hosted.sync(config: config, in: context)
+        XCTAssertEqual(firstSync, 2)
+        let feed = try XCTUnwrap(context.fetch(FetchDescriptor<Feed>()).first)
+        UserDefaults.standard.set("permanent", forKey: "deleteBehavior")
+        LibraryStore().deleteArticle(
+            try XCTUnwrap(feed.articles.first { $0.id == "miniflux:70" }), in: context)
+
+        // Same server identifier again: stays out.
+        let sameIDSync = try await hosted.sync(config: config, in: context)
+        XCTAssertEqual(sameIDSync, 0)
+        XCTAssertEqual(feed.articles.map(\.id), ["miniflux:72"])
+        // Upstream guid change: a new server entry under the same link.
+        entries([(71, "https://h.example/one"), (72, "https://h.example/two")])
+        let changedIDSync = try await hosted.sync(config: config, in: context)
+        XCTAssertEqual(changedIDSync, 0)
+        XCTAssertEqual(feed.articles.map(\.id), ["miniflux:72"])
+    }
+
+    /// The merged Google Reader path (#7 + #9): a permanently deleted
+    /// item is neither resurrected nor written back to the provider,
+    /// a live item still reconciles the server's read/favorite state,
+    /// and an upstream id change under the same link stays suppressed.
+    @MainActor
+    func testGReaderSyncRespectsTombstonesAndReconcilesLiveItems() async throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [FakeProviderProtocol.self]
+        let hosted = HostedSync(session: URLSession(configuration: configuration))
+        let config = HostedConfig(kind: .theOldReader, baseURL: "https://theoldreader.com",
+                                  username: "", token: "tok")
+        var stream = #"{"items":[{"id":"item1","title":"A","canonical":[{"href":"https://x.example/one"}],"categories":[]},{"id":"item2","title":"B","canonical":[{"href":"https://x.example/two"}],"categories":[]}]}"#
+        FakeProviderProtocol.reset()
+        defer { FakeProviderProtocol.reset() }
+        FakeProviderProtocol.handler = { request, _ in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/subscription/list") {
+                return (200, Data(#"{"subscriptions":[{"id":"feed1","title":"F","url":"https://x.example/feed","categories":[]}]}"#.utf8))
+            }
+            return (200, Data(stream.utf8))
+        }
+
+        let firstSync = try await hosted.sync(config: config, in: context)
+        XCTAssertEqual(firstSync, 2)
+        let feed = try XCTUnwrap(context.fetch(FetchDescriptor<Feed>()).first)
+        let doomed = try XCTUnwrap(feed.articles.first { $0.id == "greader:theOldReader:item1" })
+        // A queued hosted change dies with the article row.
+        doomed.pendingHostedRead = true
+        try context.save()
+        UserDefaults.standard.set("permanent", forKey: "deleteBehavior")
+        LibraryStore().deleteArticle(doomed, in: context)
+
+        // Same item again, and the live item read and starred on the
+        // server: the deleted one stays out with no write sent for it,
+        // the live one reconciles.
+        stream = #"{"items":[{"id":"item1","title":"A","canonical":[{"href":"https://x.example/one"}],"categories":[]},{"id":"item2","title":"B","canonical":[{"href":"https://x.example/two"}],"categories":["user/-/state/com.google/read","user/-/state/com.google/starred"]}]}"#
+        FakeProviderProtocol.recorded = []
+        let secondSync = try await hosted.sync(config: config, in: context)
+        XCTAssertEqual(secondSync, 0)
+        XCTAssertEqual(feed.articles.map(\.id), ["greader:theOldReader:item2"])
+        XCTAssertTrue(try XCTUnwrap(feed.articles.first).isRead)
+        XCTAssertTrue(try XCTUnwrap(feed.articles.first).isFavorite)
+        XCTAssertFalse(FakeProviderProtocol.recorded.contains {
+            $0.request.url?.path.hasSuffix("/edit-tag") == true
+        })
+
+        // Upstream id change under the same link: still suppressed.
+        stream = #"{"items":[{"id":"item9","title":"A","canonical":[{"href":"https://x.example/one"}],"categories":[]},{"id":"item2","title":"B","canonical":[{"href":"https://x.example/two"}],"categories":["user/-/state/com.google/read","user/-/state/com.google/starred"]}]}"#
+        let thirdSync = try await hosted.sync(config: config, in: context)
+        XCTAssertEqual(thirdSync, 0)
+        XCTAssertEqual(feed.articles.map(\.id), ["greader:theOldReader:item2"])
+    }
+}
+
+/// Answers by URL path, so one fake session can serve a whole provider
+/// sync (feed list, then entries) without the network.
+final class RoutedFakeProviderProtocol: URLProtocol {
+    static var responses: [String: Data] = [:]
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let body = request.url.flatMap { Self.responses[$0.path] } ?? Data("{}".utf8)
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200,
                                        httpVersion: "HTTP/1.1", headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: body)

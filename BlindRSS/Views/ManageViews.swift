@@ -10,7 +10,10 @@ import SwiftUI
 /// Every row mirrors touch swipes with VoiceOver actions.
 struct DeletedArticlesView: View {
     @Environment(\.modelContext) private var context
-    @Query(sort: \DeletedArticle.deletedAt, order: .reverse) private var deleted: [DeletedArticle]
+    // Permanently deleted rows stay in the store as refresh tombstones
+    // (#9); the recoverable bin shows only soft deletes.
+    @Query(filter: #Predicate<DeletedArticle> { $0.purged == false },
+           sort: \DeletedArticle.deletedAt, order: .reverse) private var deleted: [DeletedArticle]
     @State private var store = LibraryStore()
 
     var body: some View {

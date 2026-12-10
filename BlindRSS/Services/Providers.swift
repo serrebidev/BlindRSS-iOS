@@ -412,12 +412,22 @@ final class HostedSync {
         // Per-feed article dictionaries, built once per sync: replaces a
         // linear scan of each feed's articles per entry.
         var articlesByFeedID: [String: [String: Article]] = [:]
+        // Deletion tombstones, loaded once (#9): hosted sync used to
+        // ignore them entirely, so even a soft-deleted article came
+        // back on the next sync.
+        let tombstones = DeletionTombstones.indexesByFeedID(in: context)
         while fetched < maxEntries {
             let page: MFEntries = try await request(
                 config: config,
                 path: "/v1/entries?order=published_at&direction=desc&limit=\(pageSize)&offset=\(fetched)",
                 decode: MFEntries.self)
             if page.entries.isEmpty { break }
+            let ambiguousByFeedID = Dictionary(
+                grouping: page.entries, by: { "miniflux:\($0.feed_id)" }
+            ).mapValues { entries in
+                DeletionTombstoneIndex.ambiguousURLs(
+                    entries.map { (id: "miniflux:\($0.id)", url: $0.url) })
+            }
             for entry in page.entries {
                 guard let feed = feedsByID["miniflux:\(entry.feed_id)"] else { continue }
                 if articlesByFeedID[feed.id] == nil {
@@ -426,6 +436,7 @@ final class HostedSync {
                     articlesByFeedID[feed.id] = dict
                 }
                 let articleID = "miniflux:\(entry.id)"
+                if tombstones[feed.id]?.suppressesID(articleID: articleID) == true { continue }
                 if let existing = articlesByFeedID[feed.id]?[articleID] {
                     // The server wins field by field, except a change
                     // this device still owes it (#7).
@@ -433,6 +444,8 @@ final class HostedSync {
                                    remoteFavorite: entry.starred)
                     continue
                 }
+                if tombstones[feed.id]?.suppressesURL(
+                    entry.url, ambiguous: ambiguousByFeedID[feed.id] ?? []) == true { continue }
                 let article = Article(id: articleID, title: entry.title, url: entry.url,
                                       content: entry.content ?? "", dateRaw: entry.published_at ?? "",
                                       author: entry.author ?? "", isRead: entry.status == "read",
@@ -474,6 +487,8 @@ final class HostedSync {
         let subs: GRSubs = try await request(config: config, path: "/reader/api/0/subscription/list?output=json", decode: GRSubs.self)
         var feedsByID = fetchAllFeedsByID(in: context)
         var added = 0
+        // Deletion tombstones, loaded once (#9), as in Miniflux sync.
+        let tombstones = DeletionTombstones.indexesByFeedID(in: context)
         for sub in subs.subscriptions {
             let feedID = "greader:\(config.kind.rawValue):\(sub.id)"
             let feed: Feed
@@ -489,8 +504,17 @@ final class HostedSync {
             for article in feed.articles { knownByID[article.id] = article }
             let encoded = sub.id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? sub.id
             let items: GRItems = try await request(config: config, path: "/reader/api/0/stream/contents/\(encoded)?n=50&output=json", decode: GRItems.self)
-            for item in items.items ?? [] {
+            let batch = items.items ?? []
+            let ambiguousURLs = DeletionTombstoneIndex.ambiguousURLs(batch.map {
+                (id: "greader:\(config.kind.rawValue):\($0.id)",
+                 url: $0.canonical?.first?.href ?? $0.alternate?.first?.href ?? "")
+            })
+            for item in batch {
                 let articleID = "greader:\(config.kind.rawValue):\(item.id)"
+                // A deleted article stays deleted (#9), checked
+                // before reconciliation so sync can neither
+                // resurrect it nor touch its state.
+                if tombstones[feed.id]?.suppressesID(articleID: articleID) == true { continue }
                 let cats = item.categories ?? []
                 let remoteRead = cats.contains(where: { $0.hasSuffix("/state/com.google/read") })
                 let remoteFavorite = cats.contains(where: { $0.hasSuffix("/state/com.google/starred") })
@@ -504,6 +528,12 @@ final class HostedSync {
                     continue
                 }
                 let link = item.canonical?.first?.href ?? item.alternate?.first?.href ?? ""
+                // Re-adds only (#9): an upstream id change for the
+                // same link must not resurrect a deleted article,
+                // while a live article sharing a link keeps
+                // reconciling above.
+                if tombstones[feed.id]?.suppressesURL(
+                    link, ambiguous: ambiguousURLs) == true { continue }
                 let article = Article(id: articleID, title: item.title ?? "Untitled", url: link,
                                       content: item.content?.content ?? item.summary?.content ?? "",
                                       date: item.published.map { Date(timeIntervalSince1970: TimeInterval($0)) },
