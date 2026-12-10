@@ -155,6 +155,39 @@ final class FullTextAuditTests: XCTestCase {
         XCTAssertNil(RecoveryPolicy.sanitizedURL("https://192.168.1.10/story?x=1"))
         XCTAssertNil(RecoveryPolicy.sanitizedURL("http://localhost/story"))
         XCTAssertNil(RecoveryPolicy.sanitizedURL("https://printer.local/story"))
+        // Embedded credentials are the reader's, not a recovery service's.
+        XCTAssertEqual(RecoveryPolicy.sanitizedURL("https://reader:hunter2@example.com:8443/story?x=1#top"),
+                       "https://example.com:8443/story")
+        XCTAssertEqual(RecoveryPolicy.sanitizedURL("https://reader@example.com/story"),
+                       "https://example.com/story")
+        XCTAssertNotNil(RecoveryPolicy.sanitizedURL("https://example.com./story"))
+        // A trailing dot is the same host, and a single label or an
+        // address spelling is never a public name.
+        for bad in ["http://localhost./story", "https://printer.local./story",
+                    "http://app.localhost/story", "http://nas/story",
+                    "http://nas./story", "https://1.2.3.999/story",
+                    "https://2130706433/story"] {
+            XCTAssertNil(RecoveryPolicy.sanitizedURL(bad), bad)
+        }
+    }
+
+    func testLargeChallengePageIsStillGated() {
+        let padding = "<script>" + String(repeating: "var x = 1; ", count: 8_000) + "</script>"
+        let challenge = "<html><head>" + padding + "</head><body>"
+            + "<script>AwsWafIntegration.getToken();</script>"
+            + "<div id=\"challenge-container\">Please wait while we verify you are not a robot.</div>"
+            + "</body></html>"
+        XCTAssertGreaterThan(challenge.utf8.count, 60_000)
+        XCTAssertTrue(FetchFallbacks.looksGated(challenge))
+        // The same security machinery on a page with a real story to
+        // read is not a gate.
+        let story = String(repeating: "<p>The council voted on Tuesday to rebuild the harbour "
+                           + "wall after the winter storms, and work begins in the spring.</p>\n",
+                           count: 40)
+        let article = "<html><head>" + padding + "<script>AwsWafIntegration.getToken();</script>"
+            + "</head><body><article>" + story + "</article></body></html>"
+        XCTAssertGreaterThan(article.utf8.count, 60_000)
+        XCTAssertFalse(FetchFallbacks.looksGated(article))
     }
 
     func testSharedDeadline() {

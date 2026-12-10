@@ -110,7 +110,7 @@ enum FullTextService {
         // A direct MP3 has no page to scrape, but its ID3 tag often carries
         // the complete show notes (desktop embedded_id3_metadata).
         if ID3Notes.isMP3(url), let mediaURL = URL(string: url) {
-            let blocks = await id3Notes(mediaURL).map(ID3Notes.blocks) ?? []
+            let blocks = await id3Notes(mediaURL, deadline: deadline).map(ID3Notes.blocks) ?? []
             guard textLength(blocks) > 0 else { throw Failure.noArticle }
             guard textLength(blocks) > feedText.count else { throw Failure.notLonger }
             return FullText(blocks: blocks)
@@ -119,7 +119,7 @@ enum FullTextService {
         var candidates: [[ReaderBlock]] = []
         var page: String?
         if articleID.hasPrefix("miniflux:"), let config = HostedConfig.load(), config.kind == .miniflux,
-           let html = try? await minifluxContent(entryID: String(articleID.dropFirst("miniflux:".count)), config: config) {
+           let html = try? await minifluxContent(entryID: String(articleID.dropFirst("miniflux:".count)), config: config, deadline: deadline) {
             best = HTMLText.articleBlocks(fromPage: html, url: url)
             if !best.isEmpty { candidates.append(best) }
         }
@@ -258,8 +258,11 @@ enum FullTextService {
            let text = FetchFallbacks.smryText(stream) {
             return HTMLText.blocks(fromPlainText: text)
         }
-        if let lookup = FetchFallbacks.waybackLookupURL(url),
-           let (data, _) = try? await URLSession.shared.data(from: lookup) {
+        // The lookup goes through body() like every other fallback, so
+        // it checks the shared deadline, is timed out by what is left
+        // of it, and must answer 2xx (issue #63).
+        if let lookup = await body(FetchFallbacks.waybackLookupURL(url), accept: "application/json"),
+           let data = lookup.data(using: .utf8) {
             for snapshot in FetchFallbacks.waybackSnapshots(data) {
                 if let html = await body(snapshot) {
                     let blocks = HTMLText.articleBlocks(fromPage: html, url: url)
@@ -271,9 +274,10 @@ enum FullTextService {
     }
 
     /// One ranged request: the 10-byte header, then only the declared tag.
-    private static func id3Notes(_ url: URL) async -> ID3Notes.Notes? {
+    private static func id3Notes(_ url: URL, deadline: FullTextDeadline) async -> ID3Notes.Notes? {
+        guard !deadline.isExpired else { return nil }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 20
+        request.timeoutInterval = min(20, deadline.remaining())
         request.setValue("bytes=0-\(ID3Notes.maxTag - 1)", forHTTPHeaderField: "Range")
         guard let (stream, response) = try? await URLSession.shared.bytes(for: request),
               (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? false else { return nil }
@@ -303,13 +307,17 @@ enum FullTextService {
     }
 
     /// Miniflux "fetch original content" (GET /v1/entries/{id}/fetch-content).
-    private static func minifluxContent(entryID: String, config: HostedConfig) async throws -> String {
-        // Same credential rule as HostedSync.request (#13): the Miniflux
-        // token only ever goes to a secure base URL.
+    private static func minifluxContent(entryID: String, config: HostedConfig,
+                                        deadline: FullTextDeadline) async throws -> String {
+        // Under the shared deadline like every other source (issue #63):
+        // a slow server extraction must not spend time the chain no
+        // longer has. Same credential rule as HostedSync.request (#13):
+        // the Miniflux token only ever goes to a secure base URL.
+        guard !deadline.isExpired else { throw Failure.noArticle }
         guard let base = HostedSync.requestBaseURL(for: config),
               let url = URL(string: "\(base)/v1/entries/\(entryID)/fetch-content") else { throw Failure.noLink }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 30
+        request.timeoutInterval = min(30, deadline.remaining())
         request.setValue(config.token, forHTTPHeaderField: "X-Auth-Token")
         let (data, response) = try await URLSession.shared.data(for: request)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
