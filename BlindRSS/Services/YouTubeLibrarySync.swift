@@ -27,8 +27,15 @@ enum YouTubeSyncSettings {
     static let enabledKey = "youtubeSync.enabled"
     static let categoryKey = "youtubeSync.category"
     static let lastSyncAtKey = "youtubeSync.lastSyncAt"
+    static let lastAttemptAtKey = "youtubeSync.lastAttemptAt"
     static let lastStatusKey = "youtubeSync.lastStatus"
     static let knownChannelsKey = "youtubeSync.knownChannels"
+    static let rememberedReadKey = "youtubeSync.rememberedReadRecommendations"
+
+    /// Read recommendation video ids remembered after their rows
+    /// were pruned at the retention cap (audit 3300 finding 3),
+    /// oldest first; the store never grows past the cap.
+    static let maxRememberedReadIDs = 500
 
     /// Desktop SYNC_INTERVAL_SECONDS (15 minutes), checked from the
     /// existing periodic refresh paths; never sooner than this.
@@ -69,8 +76,24 @@ enum YouTubeSyncSettings {
         set { UserDefaults.standard.set(Array(newValue).sorted(), forKey: knownChannelsKey) }
     }
 
+    /// When the last sync attempt failed (audit 3300 finding 2).
+    static var lastAttemptAt: Date? {
+        let seconds = UserDefaults.standard.double(forKey: lastAttemptAtKey)
+        return seconds > 0 ? Date(timeIntervalSince1970: seconds) : nil
+    }
+
     static func recordSuccess(_ message: String, at date: Date = Date()) {
         UserDefaults.standard.set(date.timeIntervalSince1970, forKey: lastSyncAtKey)
+        UserDefaults.standard.removeObject(forKey: lastAttemptAtKey)
+        lastStatus = message
+    }
+
+    /// A failed attempt backs off to the same interval as a
+    /// success (finding 2): without this stamp a revoked token or
+    /// a changed response shape re-ran the full channel walk on
+    /// every periodic refresh.
+    static func recordFailure(_ message: String, at date: Date = Date()) {
+        UserDefaults.standard.set(date.timeIntervalSince1970, forKey: lastAttemptAtKey)
         lastStatus = message
     }
 
@@ -78,12 +101,33 @@ enum YouTubeSyncSettings {
         lastStatus = message
     }
 
+    /// Remembered read recommendation ids, oldest first, capped
+    /// at `maxRememberedReadIDs` newest entries.
+    static var rememberedReadRecommendationIDs: [String] {
+        get { UserDefaults.standard.stringArray(forKey: rememberedReadKey) ?? [] }
+        set {
+            var ids: [String] = []
+            for id in newValue where !id.isEmpty && !ids.contains(id) { ids.append(id) }
+            if ids.count > maxRememberedReadIDs { ids = Array(ids.suffix(maxRememberedReadIDs)) }
+            UserDefaults.standard.set(ids, forKey: rememberedReadKey)
+        }
+    }
+
+    static func rememberReadRecommendationIDs(_ ids: [String]) {
+        guard !ids.isEmpty else { return }
+        var remembered = rememberedReadRecommendationIDs.filter { !ids.contains($0) }
+        remembered.append(contentsOf: ids)
+        rememberedReadRecommendationIDs = remembered
+    }
+
     /// Whether a periodic sync is due: enabled, and either never
-    /// synced or the interval has elapsed since the last success.
+    /// attempted or the interval has elapsed since the last
+    /// attempt — success or failure, whichever is newer (finding 2).
     static func isDue(now: Date = Date()) -> Bool {
         guard isEnabled else { return false }
-        guard let lastSyncAt else { return true }
-        return now.timeIntervalSince(lastSyncAt) >= intervalSeconds
+        let bases = [lastSyncAt, lastAttemptAt].compactMap { $0 }
+        guard let last = bases.max() else { return true }
+        return now.timeIntervalSince(last) >= intervalSeconds
     }
 
     /// Sign-out cleanup for the settings side (#4): the opt-in,
@@ -95,8 +139,10 @@ enum YouTubeSyncSettings {
         defaults.removeObject(forKey: enabledKey)
         defaults.removeObject(forKey: categoryKey)
         defaults.removeObject(forKey: lastSyncAtKey)
+        defaults.removeObject(forKey: lastAttemptAtKey)
         defaults.removeObject(forKey: lastStatusKey)
         defaults.removeObject(forKey: knownChannelsKey)
+        defaults.removeObject(forKey: rememberedReadKey)
     }
 }
 
@@ -114,7 +160,27 @@ enum YouTubeLibrarySync {
     /// account with hundreds of subscriptions cannot burst.
     static let maxNewChannelsPerSync = 100
 
+    /// Read recommendation rows kept after they leave the current
+    /// page (audit 3300 finding 3): newest first up to this cap;
+    /// pruned read ids beyond it are remembered (bounded) in
+    /// settings, so a returning video is still read.
+    nonisolated static let maxRetainedReadRecommendations = 500
+
     private static var syncRunning = false
+
+    /// Bumped on sign-out cleanup (finding 5): a sync in flight
+    /// captures the generation at start and re-checks it after
+    /// every await, so it can never recreate the recommendations
+    /// feed or settings after cleanup deleted them.
+    private static var syncGeneration = 0
+
+    /// True only for the exact YouTube hosts (audit 3300 finding
+    /// 4): look-alikes such as `youtube.com.evil.example` or
+    /// `notyoutube.com` never pass, unlike a substring test.
+    nonisolated static func isExactYouTubeHost(_ host: String?) -> Bool {
+        guard let host = host?.lowercased() else { return false }
+        return host == "youtube.com" || host == "www.youtube.com"
+    }
 
     struct Outcome: Equatable {
         var addedChannels: Int
@@ -137,12 +203,11 @@ enum YouTubeLibrarySync {
     /// youtube_channel_id_from_feed_url).
     nonisolated static func channelID(fromFeedURL raw: String) -> String? {
         guard let url = URL(string: raw),
-              url.host?.lowercased().contains("youtube.com") == true,
+              isExactYouTubeHost(url.host),
               url.path.lowercased() == "/feeds/videos.xml",
               let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?
                 .queryItems?.first(where: { $0.name == "channel_id" })?.value,
-              id.hasPrefix("UC"), id.count == 24,
-              id.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" })
+              YouTubeTVAuth.isValidChannelID(id)
         else { return nil }
         return id
     }
@@ -197,10 +262,16 @@ enum YouTubeLibrarySync {
     /// Rows no longer recommended are pruned unless favorited, so
     /// the feed stays a current snapshot without losing favorites;
     /// a user-deleted row is tombstoned and never re-added.
+    /// Read state persists across snapshots (audit 3300 finding
+    /// 3): read rows that leave the page are retained up to
+    /// `maxRetainedRead`, and read ids pruned beyond that cap are
+    /// remembered (bounded in settings) so a video recommended
+    /// again later returns read instead of unread.
     /// Callers save; a failed browse never reaches here.
     @discardableResult
     static func mergeRecommendations(videos: [YouTubeService.VideoResult], into feed: Feed,
-                                     in context: ModelContext, now: Date = Date()) -> (added: Int, pruned: Int) {
+                                     in context: ModelContext, now: Date = Date(),
+                                     maxRetainedRead: Int = maxRetainedReadRecommendations) -> (added: Int, pruned: Int) {
         let tombstones = DeletionTombstones.index(feedID: feed.id, in: context)
         var byVideoID: [String: Article] = [:]
         for article in feed.articles {
@@ -208,6 +279,7 @@ enum YouTubeLibrarySync {
                 byVideoID[videoID] = article
             }
         }
+        let rememberedRead = Set(YouTubeSyncSettings.rememberedReadRecommendationIDs)
         var added = 0
         var currentIDs = Set<String>()
         for (position, video) in videos.enumerated() {
@@ -223,6 +295,7 @@ enum YouTubeLibrarySync {
                 id: articleID, title: video.title, url: video.watchURL, content: "",
                 summary: nil, date: now.addingTimeInterval(-Double(position)),
                 dateRaw: video.publishedText, author: video.channel,
+                isRead: rememberedRead.contains(video.videoID),
                 mediaURL: video.watchURL, mediaType: "video/youtube", feed: feed)
             feed.articles.append(article)
             context.insert(article)
@@ -230,12 +303,30 @@ enum YouTubeLibrarySync {
             added += 1
         }
         var pruned = 0
+        var prunedReadIDs: [String] = []
+        // Read rows that left the page are retained newest-first
+        // up to the cap; only the excess is pruned (and remembered
+        // below). Unread rows prune as before; favorites never do.
+        let staleRead = feed.articles
+            .filter { article in
+                guard let videoID = videoID(fromArticleID: article.id, feedID: feed.id) else { return false }
+                return !currentIDs.contains(videoID) && !article.isFavorite && article.isRead
+            }
+            .sorted { ($0.date ?? .distantPast) > ($1.date ?? .distantPast) }
+        let retainedReadIDs = Set(staleRead.prefix(max(0, maxRetainedRead)).compactMap {
+            videoID(fromArticleID: $0.id, feedID: feed.id)
+        })
         for article in Array(feed.articles) {
             guard let videoID = videoID(fromArticleID: article.id, feedID: feed.id),
                   !currentIDs.contains(videoID), !article.isFavorite else { continue }
+            if article.isRead, retainedReadIDs.contains(videoID) { continue }
             feed.articles.removeAll { $0.id == article.id }
             context.delete(article)
             pruned += 1
+            if article.isRead { prunedReadIDs.append(videoID) }
+        }
+        if !prunedReadIDs.isEmpty {
+            YouTubeSyncSettings.rememberReadRecommendationIDs(prunedReadIDs)
         }
         return (added, pruned)
     }
@@ -262,6 +353,10 @@ enum YouTubeLibrarySync {
     static func refreshRecommendations(feed: Feed, in context: ModelContext, quiet: Bool = false,
                                        account: YouTubeAccount = .shared) async -> Result<Int, YouTubeAccountError> {
         let result = await account.recommendationsResult()
+        // Signed out while the browse was in flight (audit 3300
+        // finding 5): write nothing, record nothing — sign-out
+        // cleanup already removed the account data.
+        guard account.isSignedIn else { return .failure(.notSignedIn) }
         switch result {
         case .failure(let error):
             YouTubeSyncSettings.recordStatus("Recommendations: \(error.message)")
@@ -286,6 +381,26 @@ enum YouTubeLibrarySync {
 
     // MARK: Subscription sync
 
+    /// The spoken/stored summary for one sync run (audit 3300
+    /// finding 5): hitting the per-sync cap is reported honestly
+    /// as incomplete with a remainder to pick up next time, never
+    /// as a full success that hides the rest.
+    nonisolated static func syncOutcomeMessage(added: Int, failed: Int, remaining: Int,
+                                               recommendationsAdded: Int, recommendationsMessage: String,
+                                               category: String) -> (message: String, succeeded: Bool) {
+        let succeeded = failed == 0 && remaining == 0 && recommendationsMessage.isEmpty
+        let lead = succeeded ? "YouTube sync complete." : "YouTube sync incomplete."
+        var message = "\(lead) \(added) new channel feeds added to \(CategoryPath.spoken(category)). "
+            + "\(recommendationsAdded) new recommendations.\(recommendationsMessage)"
+        if failed > 0 {
+            message += " \(failed) channels could not be added and will be retried."
+        }
+        if remaining > 0 {
+            message += " \(remaining) more channels remain and will be added on the next YouTube sync."
+        }
+        return (message, succeeded)
+    }
+
     /// One full sync: subscriptions into the chosen category, then
     /// recommendations. A failed channel browse aborts before
     /// anything changes — the library is exactly as it was. New
@@ -307,15 +422,28 @@ enum YouTubeLibrarySync {
         }
         syncRunning = true
         defer { syncRunning = false }
+        let generation = syncGeneration
+        // Re-checked after every await (finding 5): signed out,
+        // or cleanup ran, while this sync was in flight.
+        func aborted() -> Bool {
+            generation != syncGeneration || !account.isSignedIn
+        }
+        let stoppedMessage = "YouTube sync stopped because you signed out. Nothing more was changed."
 
         let subscribed: [YouTubeTVAuth.ChannelRef]
         switch await account.subscribedChannels() {
         case .failure(let error):
-            YouTubeSyncSettings.recordStatus(error.message)
+            if aborted() {
+                return Outcome(addedChannels: 0, recommendationsAdded: 0, message: stoppedMessage, succeeded: false)
+            }
+            YouTubeSyncSettings.recordFailure(error.message)
             if !quiet { Announcer.announce(error.message) }
             return Outcome(addedChannels: 0, recommendationsAdded: 0, message: error.message, succeeded: false)
         case .success(let channels):
             subscribed = channels
+        }
+        if aborted() {
+            return Outcome(addedChannels: 0, recommendationsAdded: 0, message: stoppedMessage, succeeded: false)
         }
 
         let store = LibraryStore()
@@ -323,18 +451,35 @@ enum YouTubeLibrarySync {
         let plan = planNewChannels(subscribed: subscribed,
                                    known: YouTubeSyncSettings.knownChannelIDs,
                                    existing: existingChannelIDs(in: context))
+        // Channels past the per-sync cap stay unknown to the next
+        // run (finding 5): the outcome names the remainder.
+        let attempted = Array(plan.prefix(maxNewChannelsPerSync))
+        let remaining = plan.count - attempted.count
         var added = 0
         var failed = 0
-        for channel in plan.prefix(maxNewChannelsPerSync) {
+        for channel in attempted {
+            if aborted() {
+                return Outcome(addedChannels: added, recommendationsAdded: 0,
+                               message: stoppedMessage, succeeded: false)
+            }
             do {
+                // Quiet local-only add (finding 1): never routed
+                // to a signed-in hosted provider, and never one
+                // VoiceOver announcement per channel. This sync
+                // speaks at most its one summary below (and the
+                // periodic path stays quiet, as elsewhere).
                 _ = try await store.addFeed(urlString: channelFeedURL(channelID: channel.channelID),
-                                            category: category, in: context)
+                                            category: category, quiet: true, localOnly: true, in: context)
                 added += 1
             } catch {
                 // One bad channel never blocks the rest, and it is
                 // not marked known, so the next sync retries it.
                 failed += 1
             }
+        }
+        if aborted() {
+            return Outcome(addedChannels: added, recommendationsAdded: 0,
+                           message: stoppedMessage, succeeded: false)
         }
         // Known grows by every subscribed channel that is a feed
         // now (added here or already present); a failed add stays
@@ -343,6 +488,10 @@ enum YouTubeLibrarySync {
         YouTubeSyncSettings.knownChannelIDs = YouTubeSyncSettings.knownChannelIDs
             .union(subscribed.map(\.channelID).filter { existingAfter.contains($0) })
 
+        if aborted() {
+            return Outcome(addedChannels: added, recommendationsAdded: 0,
+                           message: stoppedMessage, succeeded: false)
+        }
         let feed = ensureRecommendationsFeed(in: context)
         var recommendationsAdded = 0
         var recommendationsMessage = ""
@@ -352,15 +501,24 @@ enum YouTubeLibrarySync {
         case .failure(let error):
             recommendationsMessage = " Recommendations: \(error.message)"
         }
+        if aborted() {
+            return Outcome(addedChannels: added, recommendationsAdded: recommendationsAdded,
+                           message: stoppedMessage, succeeded: false)
+        }
 
-        let succeeded = failed == 0 && recommendationsMessage.isEmpty
-        let message = "YouTube sync complete. \(added) new channel feeds added to \(CategoryPath.spoken(category)). "
-            + "\(recommendationsAdded) new recommendations.\(recommendationsMessage)"
-            + (failed > 0 ? " \(failed) channels could not be added and will be retried." : "")
+        let outcome = Self.syncOutcomeMessage(added: added, failed: failed, remaining: remaining,
+                                              recommendationsAdded: recommendationsAdded,
+                                              recommendationsMessage: recommendationsMessage,
+                                              category: category)
+        let succeeded = outcome.succeeded
+        let message = outcome.message
         if succeeded {
             YouTubeSyncSettings.recordSuccess(message)
         } else {
-            YouTubeSyncSettings.recordStatus(message)
+            // Incomplete (cap remainder, failed adds, or a
+            // recommendations failure): back off, and the
+            // remainder is picked up by the next due run.
+            YouTubeSyncSettings.recordFailure(message)
         }
         if !quiet { Announcer.announce(message) }
         return Outcome(addedChannels: added, recommendationsAdded: recommendationsAdded,
@@ -384,6 +542,9 @@ enum YouTubeLibrarySync {
     /// in the UI and here, because a sign-out that deleted saved
     /// feeds would lose library data.
     static func removeAccountData(in context: ModelContext) {
+        // Invalidate any sync in flight first (finding 5), so its
+        // post-await re-checks abort before recreating anything.
+        syncGeneration += 1
         let feedID = recommendationsFeedID
         if let feed = (try? context.fetch(FetchDescriptor<Feed>(
             predicate: #Predicate { $0.id == feedID })))?.first {

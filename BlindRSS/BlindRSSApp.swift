@@ -120,10 +120,14 @@ enum BackgroundRefresh {
     static func run(container: ModelContainer) async {
         let context = container.mainContext
         let feeds = (try? context.fetch(FetchDescriptor<Feed>())) ?? []
-        guard !feeds.isEmpty else { return }
-        // New articles raise a notification when that setting is on.
-        await LibraryStore().refreshAll(feeds: feeds, in: context, quiet: true)
+        if !feeds.isEmpty {
+            // New articles raise a notification when that setting is on.
+            await LibraryStore().refreshAll(feeds: feeds, in: context, quiet: true)
+        }
         // Opt-in YouTube subscription sync (#4), same 15-minute bound.
+        // Runs even with an empty library so periodic sync can
+        // bootstrap one (audit 3300 finding 5); syncIfDue checks
+        // enabled, signed in, and due itself.
         await YouTubeLibrarySync.syncIfDue(in: context)
         await SpotlightIndex.update()
     }

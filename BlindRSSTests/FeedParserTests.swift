@@ -1017,9 +1017,11 @@ final class ParityFeatureTests: XCTestCase {
     }
 
     func testYouTubeChannelPageExtraction() {
-        let html = "<script>var x = {\"channelId\":\"UCabcdefghij1234567890\",\"other\":1};</script>"
+        // Exactly 24 chars: the shared channel-id validation
+        // (audit 3300 finding 4) rejects shorter ids.
+        let html = "<script>var x = {\"channelId\":\"UCabcdefghij123456789012\",\"other\":1};</script>"
         XCTAssertEqual(SocialResolver.channelFeedURL(fromChannelPageHTML: html),
-                       "https://www.youtube.com/feeds/videos.xml?channel_id=UCabcdefghij1234567890")
+                       "https://www.youtube.com/feeds/videos.xml?channel_id=UCabcdefghij123456789012")
     }
 
     // MARK: YouTube transcript

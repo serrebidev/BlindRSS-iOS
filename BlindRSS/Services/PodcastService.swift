@@ -658,7 +658,7 @@ enum SocialResolver {
             guard let start = html.range(of: marker) else { continue }
             let rest = html[start.upperBound...]
             let id = rest.prefix(while: { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" })
-            if id.hasPrefix("UC"), id.count > 10 {
+            if YouTubeTVAuth.isValidChannelID(String(id)) {
                 return "https://www.youtube.com/feeds/videos.xml?channel_id=\(id)"
             }
         }
