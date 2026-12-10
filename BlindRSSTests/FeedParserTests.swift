@@ -1764,12 +1764,17 @@ final class FakeProviderProtocol: URLProtocol {
     static var body = Data()
     static var lastRequest: URLRequest?
     static var lastBody = Data()
+    /// Per-request answers and a request log for multi-call flows
+    /// (#8); nil keeps the single canned status and body above.
+    static var responder: ((URLRequest) -> (Int, Data))?
+    static var requests: [(method: String, url: String, body: Data)] = []
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
         Self.lastRequest = request
+        Self.lastBody = Data()
         if let body = request.httpBody {
             Self.lastBody = body
         } else if let stream = request.httpBodyStream {
@@ -1784,12 +1789,248 @@ final class FakeProviderProtocol: URLProtocol {
             stream.close()
             Self.lastBody = data
         }
-        let response = HTTPURLResponse(url: request.url!, statusCode: Self.status,
+        Self.requests.append((request.httpMethod ?? "", request.url?.absoluteString ?? "", Self.lastBody))
+        let (status, body) = Self.responder?(request) ?? (Self.status, Self.body)
+        let response = HTTPURLResponse(url: request.url!, statusCode: status,
                                        httpVersion: "HTTP/1.1", headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Self.body)
+        client?.urlProtocol(self, didLoad: body)
         client?.urlProtocolDidFinishLoading(self)
     }
 
     override func stopLoading() {}
+}
+
+/// Hosted subscription management (#8) against fake providers: the
+/// server is written first, failures leave the library exactly as it
+/// was, and sync prunes only what a complete list proves is gone.
+final class HostedSubscriptionTests: XCTestCase {
+    @MainActor
+    private func makeStore(_ config: HostedConfig?) -> (LibraryStore, ModelContainer, ModelContext) {
+        let container = try! ModelContainer(for: Feed.self, Article.self, Chapter.self,
+                                            configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [FakeProviderProtocol.self]
+        FakeProviderProtocol.requests = []
+        FakeProviderProtocol.responder = nil
+        let store = LibraryStore(session: URLSession(configuration: configuration),
+                                 hostedConfig: { config })
+        return (store, container, container.mainContext)
+    }
+
+    private var miniflux: HostedConfig {
+        HostedConfig(kind: .miniflux, baseURL: "https://rss.example.com", username: "", token: "tok")
+    }
+    private var oldReader: HostedConfig {
+        HostedConfig(kind: .theOldReader, baseURL: "", username: "", token: "tok")
+    }
+
+    func testSubscriptionFormAndFeedIDs() {
+        let form = HostedSync.subscriptionEditForm(streamID: "feed/https://a.example/x", action: "edit",
+                                                   title: "New", addCategory: "Tech", removeCategory: "Old")
+        XCTAssertEqual(form, ["s": "feed/https://a.example/x", "ac": "edit", "t": "New",
+                              "a": "user/-/label/Tech", "r": "user/-/label/Old"])
+        // Uncategorized is no label at all, and a category is never the title.
+        XCTAssertEqual(HostedSync.subscriptionEditForm(streamID: "feed/x", action: "subscribe",
+                                                        addCategory: "Uncategorized"),
+                       ["s": "feed/x", "ac": "subscribe"])
+        XCTAssertEqual(HostedSync.minifluxID(feedID: "miniflux:42"), 42)
+        XCTAssertNil(HostedSync.minifluxID(feedID: "greader:bazqux:feed/x"))
+        XCTAssertEqual(HostedSync.gReaderStreamID(feedID: "greader:bazqux:feed/https://a.example/x", kind: .bazqux),
+                       "feed/https://a.example/x")
+        XCTAssertNil(HostedSync.gReaderStreamID(feedID: "greader:bazqux:feed/x", kind: .theOldReader))
+    }
+
+    @MainActor
+    func testMinifluxAddSubscribesOnServerAndMirrors() async throws {
+        let (store, container, context) = makeStore(miniflux)
+        defer { _ = container; FakeProviderProtocol.responder = nil }
+        FakeProviderProtocol.responder = { request in
+            let path = request.url?.path ?? ""
+            switch (request.httpMethod ?? "", path) {
+            case ("GET", "/v1/categories"): return (200, Data(#"[{"id":3,"title":"Tech"}]"#.utf8))
+            case ("POST", "/v1/feeds"): return (201, Data(#"{"feed_id":7}"#.utf8))
+            case ("GET", "/v1/feeds/7"):
+                return (200, Data(#"{"id":7,"title":"Server Title","feed_url":"https://a.example/feed","category":{"id":3,"title":"Tech"}}"#.utf8))
+            case ("GET", "/v1/feeds/7/entries"):
+                return (200, Data(#"{"entries":[{"id":70,"feed_id":7,"title":"One","url":"https://a.example/1","status":"unread","starred":false}]}"#.utf8))
+            default: return (500, Data())
+            }
+        }
+        let feed = try await store.addFeed(urlString: "https://a.example/feed", category: "Tech", in: context)
+        XCTAssertEqual(feed.id, "miniflux:7")
+        XCTAssertEqual(feed.title, "Server Title")
+        XCTAssertEqual(feed.category, "Tech")
+        XCTAssertEqual(feed.articles.map(\.id), ["miniflux:70"])
+        let post = FakeProviderProtocol.requests.first { $0.method == "POST" }
+        XCTAssertEqual(post?.url, "https://rss.example.com/v1/feeds")
+        let body = try JSONSerialization.jsonObject(with: post?.body ?? Data()) as? [String: Any]
+        XCTAssertEqual(body?["feed_url"] as? String, "https://a.example/feed")
+        XCTAssertEqual(body?["category_id"] as? Int, 3)
+    }
+
+    @MainActor
+    func testFailedHostedAddAddsNothing() async throws {
+        let (store, container, context) = makeStore(miniflux)
+        defer { _ = container; FakeProviderProtocol.responder = nil }
+        FakeProviderProtocol.responder = { request in
+            request.url?.path == "/v1/categories" ? (200, Data(#"[{"id":1,"title":"All"}]"#.utf8)) : (500, Data())
+        }
+        do {
+            _ = try await store.addFeed(urlString: "https://a.example/feed", category: "All", in: context)
+            XCTFail("a refused subscription must throw")
+        } catch let error as HostedSubscriptionError {
+            XCTAssertTrue((error.errorDescription ?? "").contains("Nothing was changed"))
+        }
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Feed>()), 0)
+    }
+
+    @MainActor
+    func testGReaderAddIsVerifiedAgainstSubscriptionList() async throws {
+        let (store, container, context) = makeStore(oldReader)
+        defer { _ = container; FakeProviderProtocol.responder = nil }
+        FakeProviderProtocol.responder = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/subscription/edit") { return (200, Data("OK".utf8)) }
+            if path.hasSuffix("/subscription/list") {
+                return (200, Data(#"{"subscriptions":[{"id":"feed/https://a.example/feed","title":"A","url":"https://a.example/feed","categories":[{"label":"Tech"}]}]}"#.utf8))
+            }
+            return (200, Data(#"{"items":[]}"#.utf8))
+        }
+        let feed = try await store.addFeed(urlString: "https://a.example/feed", category: "Tech", in: context)
+        XCTAssertEqual(feed.id, "greader:theOldReader:feed/https://a.example/feed")
+        XCTAssertEqual(feed.category, "Tech")
+        let edit = FakeProviderProtocol.requests.first { $0.method == "POST" }
+        XCTAssertEqual(edit?.url, "https://theoldreader.com/reader/api/0/subscription/edit")
+        let sent = String(data: edit?.body ?? Data(), encoding: .utf8) ?? ""
+        XCTAssertTrue(sent.contains("ac=subscribe"), sent)
+        XCTAssertTrue(sent.contains("a=user%2F-%2Flabel%2FTech"), sent)
+        XCTAssertFalse(sent.contains("t=Tech"), sent)
+
+        // A bare OK the list does not back up adds nothing.
+        FakeProviderProtocol.responder = { request in
+            (request.url?.path ?? "").hasSuffix("/subscription/edit")
+                ? (200, Data("OK".utf8)) : (200, Data(#"{"subscriptions":[]}"#.utf8))
+        }
+        do {
+            _ = try await store.addFeed(urlString: "https://b.example/feed", in: context)
+            XCTFail("an unproven subscription must throw")
+        } catch is HostedSubscriptionError {}
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Feed>()), 1)
+    }
+
+    @MainActor
+    func testUnsubscribeIsRemoteFirst() async throws {
+        let (store, container, context) = makeStore(miniflux)
+        defer { _ = container; FakeProviderProtocol.responder = nil }
+        let feed = Feed(id: "miniflux:7", url: "https://a.example/feed", title: "A")
+        context.insert(feed)
+        let article = Article(id: "miniflux:70", title: "One", url: "https://a.example/1", content: "", feed: feed)
+        feed.articles.append(article)
+        context.insert(article)
+        try context.save()
+
+        FakeProviderProtocol.responder = { _ in (500, Data()) }
+        let refused = await store.removeFeed(feed, in: context)
+        XCTAssertFalse(refused)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Feed>()), 1)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Article>()), 1)
+
+        FakeProviderProtocol.responder = { request in
+            XCTAssertEqual(request.httpMethod, "DELETE")
+            XCTAssertEqual(request.url?.path, "/v1/feeds/7")
+            return (204, Data())
+        }
+        let removed = await store.removeFeed(feed, in: context)
+        XCTAssertTrue(removed)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Feed>()), 0)
+    }
+
+    @MainActor
+    func testWrongAccountFeedIsNeverTouched() async throws {
+        let (store, container, context) = makeStore(oldReader)
+        defer { _ = container; FakeProviderProtocol.responder = nil }
+        let feed = Feed(id: "miniflux:7", url: "https://a.example/feed", title: "A")
+        context.insert(feed)
+        try context.save()
+        FakeProviderProtocol.responder = { _ in (200, Data()) }
+        let removed = await store.removeFeed(feed, in: context)
+        XCTAssertFalse(removed)
+        do {
+            try await store.updateFeed(feed, title: "B", category: "Tech", in: context)
+            XCTFail("another account's feed must be refused")
+        } catch is HostedSubscriptionError {}
+        XCTAssertEqual(feed.title, "A")
+        XCTAssertTrue(FakeProviderProtocol.requests.isEmpty)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Feed>()), 1)
+    }
+
+    @MainActor
+    func testGReaderEditPushesTitleAndLabelsAndFailureKeepsLocal() async throws {
+        let (store, container, context) = makeStore(oldReader)
+        defer { _ = container; FakeProviderProtocol.responder = nil }
+        let feed = Feed(id: "greader:theOldReader:feed/https://a.example/feed",
+                        url: "https://a.example/feed", title: "A", category: "Old")
+        context.insert(feed)
+        try context.save()
+
+        FakeProviderProtocol.responder = { _ in (500, Data()) }
+        do {
+            try await store.updateFeed(feed, title: "B", category: "Tech", in: context)
+            XCTFail("a refused edit must throw")
+        } catch is HostedSubscriptionError {}
+        XCTAssertEqual(feed.title, "A")
+        XCTAssertEqual(feed.category, "Old")
+
+        FakeProviderProtocol.requests = []
+        FakeProviderProtocol.responder = { _ in (200, Data("OK".utf8)) }
+        try await store.updateFeed(feed, title: "B", category: "Tech", in: context)
+        XCTAssertEqual(feed.title, "B")
+        XCTAssertEqual(feed.category, "Tech")
+        XCTAssertFalse(feed.titleIsCustom)
+        let sent = String(data: FakeProviderProtocol.requests.first?.body ?? Data(), encoding: .utf8) ?? ""
+        for part in ["ac=edit", "t=B", "a=user%2F-%2Flabel%2FTech", "r=user%2F-%2Flabel%2FOld"] {
+            XCTAssertTrue(sent.contains(part), sent)
+        }
+    }
+
+    @MainActor
+    func testSyncPrunesOnlyProvenServerRemovals() async throws {
+        let (store, container, context) = makeStore(miniflux)
+        defer { _ = container; FakeProviderProtocol.responder = nil }
+        _ = store
+        let kept = Feed(id: "miniflux:7", url: "https://a.example/feed", title: "Stale", category: "Old")
+        let gone = Feed(id: "miniflux:99", url: "https://gone.example/feed", title: "Gone")
+        let favorite = Feed(id: "miniflux:98", url: "https://fav.example/feed", title: "Fav")
+        let local = Feed(id: "https://local.example/feed", url: "https://local.example/feed", title: "Local")
+        let other = Feed(id: "greader:bazqux:feed/x", url: "", title: "Other")
+        for feed in [kept, gone, favorite, local, other] { context.insert(feed) }
+        let starred = Article(id: "miniflux:980", title: "Starred", url: "https://fav.example/1", content: "",
+                              isFavorite: true, feed: favorite)
+        favorite.articles.append(starred)
+        context.insert(starred)
+        try context.save()
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [FakeProviderProtocol.self]
+        let sync = HostedSync(session: URLSession(configuration: configuration))
+        sync.quiet = true
+        FakeProviderProtocol.responder = { request in
+            (request.url?.path ?? "") == "/v1/feeds"
+                ? (200, Data(#"[{"id":7,"title":"Server","feed_url":"https://a.example/feed","category":{"id":3,"title":"Tech"}}]"#.utf8))
+                : (200, Data(#"{"entries":[]}"#.utf8))
+        }
+        _ = try await sync.sync(config: miniflux, in: context)
+        let ids = Set(try context.fetch(FetchDescriptor<Feed>()).map(\.id))
+        XCTAssertEqual(ids, ["miniflux:7", "miniflux:98", "https://local.example/feed", "greader:bazqux:feed/x"])
+        XCTAssertEqual(kept.title, "Server")
+        XCTAssertEqual(kept.category, "Tech")
+
+        // An empty list is not evidence the whole library went away.
+        FakeProviderProtocol.responder = { request in
+            (request.url?.path ?? "") == "/v1/feeds" ? (200, Data("[]".utf8)) : (200, Data(#"{"entries":[]}"#.utf8))
+        }
+        _ = try await sync.sync(config: miniflux, in: context)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Feed>()), 4)
+    }
 }
