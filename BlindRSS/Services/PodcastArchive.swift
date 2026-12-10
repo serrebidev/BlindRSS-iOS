@@ -95,8 +95,8 @@ enum PodcastArchive {
     static func dataPrefix(request: URLRequest, maxBytes: Int, session: URLSession) async -> Data? {
         guard maxBytes > 0 else { return Data() }
         do {
-            let stream = try await session.bytes(for: request)
-            guard let http = stream.response as? HTTPURLResponse,
+            let (stream, response) = try await session.bytes(for: request)
+            guard let http = response as? HTTPURLResponse,
                   (200..<300).contains(http.statusCode) else { return nil }
             var data = Data()
             data.reserveCapacity(min(maxBytes, 1 << 20))

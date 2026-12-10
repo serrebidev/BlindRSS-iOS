@@ -121,23 +121,23 @@ enum YouTubeBackfill {
     nonisolated static func statusKey(feedID: String) -> String { "youtubeBackfill.status.\(feedID)" }
 
     static func savedContinuation(feedID: String) -> String? {
-        UserDefaults.standard.string(forKey: continuationKey(feedID))
+        UserDefaults.standard.string(forKey: continuationKey(feedID: feedID))
     }
 
     static func saveContinuation(_ token: String?, feedID: String) {
         if let token, !token.isEmpty {
-            UserDefaults.standard.set(token, forKey: continuationKey(feedID))
+            UserDefaults.standard.set(token, forKey: continuationKey(feedID: feedID))
         } else {
-            UserDefaults.standard.removeObject(forKey: continuationKey(feedID))
+            UserDefaults.standard.removeObject(forKey: continuationKey(feedID: feedID))
         }
     }
 
     nonisolated static func status(feedID: String) -> String {
-        UserDefaults.standard.string(forKey: statusKey(feedID)) ?? ""
+        UserDefaults.standard.string(forKey: statusKey(feedID: feedID)) ?? ""
     }
 
     static func recordStatus(_ message: String, feedID: String) {
-        UserDefaults.standard.set(message, forKey: statusKey(feedID))
+        UserDefaults.standard.set(message, forKey: statusKey(feedID: feedID))
     }
 
     // MARK: Network (keyless InnerTube browse of the uploads playlist)

@@ -51,7 +51,9 @@ struct DiscussionCommentsView: View {
         comment.id.isEmpty ? "comment-\(index)" : "comment-\(comment.id)"
     }
 
-    private func index(ofID id: String) -> Int? {
+    // Named commentIndex, not index: commentView's `index` parameter
+    // (an Int) shadows a method called index(ofID:) at its call sites.
+    private func commentIndex(ofID id: String) -> Int? {
         thread.comments.firstIndex { $0.id == id }
     }
 
@@ -59,7 +61,7 @@ struct DiscussionCommentsView: View {
     private func commentView(_ comment: ForumService.ThreadLine, at index: Int) -> some View {
         let parent = ForumService.parent(of: comment, in: thread)
         let label = ForumService.spokenLabel(for: comment, in: thread)
-        VStack(alignment: .leading, spacing: 2) {
+        let content = VStack(alignment: .leading, spacing: 2) {
             Text("\(comment.depth > 0 ? "Level \(comment.depth)" : "Top-level comment") · \(comment.author)")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
@@ -76,25 +78,16 @@ struct DiscussionCommentsView: View {
                 ? "Top-level comment."
                 : "Its parent comment is not in the loaded part of this discussion."))
         .accessibilityFocused($focusedCommentKey, equals: key(for: comment, at: index))
-        .modifier(JumpToParentModifier(parent: parent) {
-            guard let parent, let parentIndex = index(ofID: parent.id) else { return }
-            focusedCommentKey = key(for: parent, at: parentIndex)
-            Announcer.announce("Parent comment by \(parent.author), level \(parent.depth).")
-        })
-    }
-}
-
-/// Adds the "Jump to parent comment" custom action only when the
-/// parent comment is actually loaded, so a reply whose parent was
-/// cut by a cap offers no action that goes nowhere.
-private struct JumpToParentModifier: ViewModifier {
-    let parent: ForumService.ThreadLine?
-    let jump: () -> Void
-
-    func body(content: Content) -> some View {
-        if parent != nil {
+        // The custom action is added directly on the built view, and
+        // only when the parent comment is actually loaded, so a reply
+        // whose parent was cut by a cap offers no action that goes
+        // nowhere. (Applied via a ViewModifier on Content, this host's
+        // compiler has no accessibilityCustomAction member there.)
+        if let parent {
             content.accessibilityCustomAction("Jump to parent comment") {
-                jump()
+                guard let parentIndex = commentIndex(ofID: parent.id) else { return }
+                focusedCommentKey = key(for: parent, at: parentIndex)
+                Announcer.announce("Parent comment by \(parent.author), level \(parent.depth).")
             }
         } else {
             content

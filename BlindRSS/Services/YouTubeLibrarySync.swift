@@ -102,10 +102,13 @@ enum YouTubeSyncSettings {
 
 @MainActor
 enum YouTubeLibrarySync {
-    /// Desktop RECOMMENDATIONS_FEED_ID.
-    static let recommendationsFeedID = "youtube-account:recommendations"
-    static let recommendationsFeedURL = "https://www.youtube.com/"
-    static let recommendationsTitle = "YouTube Recommendations"
+    /// Desktop RECOMMENDATIONS_FEED_ID. The three feed identity
+    /// constants are nonisolated (like the pure helpers below) so
+    /// synchronous tests and feed routing can read them without
+    /// hopping to the main actor; they never change.
+    nonisolated static let recommendationsFeedID = "youtube-account:recommendations"
+    nonisolated static let recommendationsFeedURL = "https://www.youtube.com/"
+    nonisolated static let recommendationsTitle = "YouTube Recommendations"
 
     /// Channels added per sync at most, so enabling sync on an
     /// account with hundreds of subscriptions cannot burst.

@@ -406,7 +406,9 @@ final class CastRelayServer {
             close(fd)
             throw named == 0 ? RelayFailure.noLANAddress : RelayFailure.listenFailed
         }
-        let port = ntohs(storage.sin_port)
+        // sin_port is in network byte order; Swift's Darwin overlay does
+        // not expose the C ntohs macro, so convert explicitly.
+        let port = UInt16(bigEndian: storage.sin_port)
         lock.lock()
         listenFD = fd
         stopped = false
