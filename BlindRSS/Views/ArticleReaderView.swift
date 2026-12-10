@@ -34,7 +34,8 @@ struct ArticleReaderView: View {
     private var resolvedTargetName: String {
         TranslationTarget.localizedName(forCode: resolvedTargetCode)
     }
-    @State private var threadLines: [String]?
+    @State private var discussionThread: ForumService.Thread?
+    @State private var discussionFailed = false
     @State private var isFetchingThread = false
     @State private var transcriptNote: String?
     @State private var structuredChapters: [Chapter]?
@@ -50,7 +51,9 @@ struct ArticleReaderView: View {
     let article: Article
 
     private var youTubeID: String? { YouTubeService.videoID(from: article.url) }
-    private var lemmyPost: (base: String, id: String)? { ForumService.lemmyPost(from: article.url) }
+    private var discussionTarget: ForumService.DiscussionTarget? {
+        ForumService.recognize(article.url)
+    }
 
     var body: some View {
         // The article's text derivations come from the memo, computed
@@ -364,40 +367,33 @@ struct ArticleReaderView: View {
                     }
                 }
 
-                if let lemmyPost {
-                    // Lemmy threads (research 0.1.13): the post's
-                    // comments from the instance's public API, indented
-                    // by depth like the desktop's thread view.
-                    Text("Thread").font(.headline).accessibilityAddTraits(.isHeader)
-                    if let threadLines {
-                        if threadLines.isEmpty {
-                            Text("No comments on this post yet.")
-                                .accessibilityLabel("No comments on this post yet.")
-                        } else {
-                            ForEach(Array(threadLines.enumerated()), id: \.offset) { _, line in
-                                Text(line)
-                                    .accessibilityLabel(line)
-                                    .textSelection(.enabled)
-                            }
-                        }
-                    } else {
+                if let discussionTarget {
+                    // Complete discussion threads (issue #5): Lemmy,
+                    // Reddit, Discourse, Groups.io, Google Groups and
+                    // Google Help links load their full thread here;
+                    // when the source cannot be read, the article
+                    // text above stays and the failure says so.
+                    Text("Discussion").font(.headline).accessibilityAddTraits(.isHeader)
+                    if let discussionThread {
+                        DiscussionCommentsView(thread: discussionThread)
+                    } else if discussionFailed {
+                        Text("Could not load the complete discussion from \(discussionTarget.sourceLabel). The article above is still available.")
+                            .accessibilityLabel("Could not load the complete discussion. The article above is still available.")
                         Button {
-                            Task {
-                                isFetchingThread = true
-                                if let thread = await ForumService.thread(base: lemmyPost.base, postID: lemmyPost.id) {
-                                    threadLines = ForumService.lines(for: thread)
-                                    Announcer.announce("Thread loaded. \(thread.comments.count) comments.")
-                                } else {
-                                    threadLines = []
-                                    Announcer.announce("Could not load this thread.")
-                                }
-                                isFetchingThread = false
-                            }
+                            Task { await loadDiscussion(discussionTarget) }
                         } label: {
-                            Label(isFetchingThread ? "Loading Thread" : "Load Thread", systemImage: "text.bubble")
+                            Label(isFetchingThread ? "Loading Discussion" : "Retry Loading Discussion", systemImage: "text.bubble")
                         }
                         .disabled(isFetchingThread)
-                        .accessibilityHint("Fetches this post's comments from its Lemmy instance.")
+                        .accessibilityHint("Tries again to fetch the complete discussion from \(discussionTarget.sourceLabel).")
+                    } else {
+                        Button {
+                            Task { await loadDiscussion(discussionTarget) }
+                        } label: {
+                            Label(isFetchingThread ? "Loading Discussion" : "Load Discussion", systemImage: "text.bubble")
+                        }
+                        .disabled(isFetchingThread)
+                        .accessibilityHint("Fetches the complete \(discussionTarget.sourceLabel) discussion with authors and nested replies.")
                     }
                 }
 
@@ -500,6 +496,25 @@ struct ArticleReaderView: View {
             if announceFailure { Announcer.announce(error.localizedDescription) }
         }
         isFetchingFullText = false
+    }
+
+    /// Loads the complete discussion for a recognized thread link
+    /// (issue #5). Failure keeps the article text on screen and says
+    /// so; the button then offers a retry instead of a blank section.
+    private func loadDiscussion(_ target: ForumService.DiscussionTarget) async {
+        guard !isFetchingThread else { return }
+        isFetchingThread = true
+        discussionFailed = false
+        if let thread = await ForumService.thread(for: target) {
+            discussionThread = thread
+            Announcer.announce(thread.truncated
+                ? "Discussion loaded. \(thread.comments.count) comments. \(ForumService.truncatedNote)"
+                : "Discussion loaded. \(thread.comments.count) comments.")
+        } else {
+            discussionFailed = true
+            Announcer.announce("Could not load this discussion. The article above is still available.")
+        }
+        isFetchingThread = false
     }
 
     /// Translates the visible blocks into the chosen target

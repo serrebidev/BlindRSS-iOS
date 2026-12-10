@@ -609,6 +609,7 @@ struct CategoriesManageView: View {
 struct OpenArticleByURLView: View {
     @State private var urlText = ""
     @State private var blocks: [ReaderBlock] = []
+    @State private var discussion: ForumService.Thread?
     @State private var status = ""
     @State private var isLoading = false
 
@@ -626,7 +627,11 @@ struct OpenArticleByURLView: View {
                 if isLoading { ProgressView("Loading").accessibilityLabel("Loading") }
                 if !status.isEmpty { Text(status).accessibilityLabel(status) }
             }
-            if !blocks.isEmpty {
+            if let discussion {
+                Section {
+                    DiscussionCommentsView(thread: discussion)
+                } header: { Text("Discussion").accessibilityAddTraits(.isHeader) }
+            } else if !blocks.isEmpty {
                 Section {
                     ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                         Text(block.text)
@@ -649,6 +654,17 @@ struct OpenArticleByURLView: View {
         isLoading = true
         status = ""
         blocks = []
+        discussion = nil
+        // Discussion links (issue #5) load their complete thread
+        // first; anything unrecognized or unreadable falls through
+        // to ordinary full-text extraction below, unchanged.
+        if let thread = await ForumService.thread(forURLString: url.absoluteString) {
+            discussion = thread
+            if thread.truncated { status = ForumService.truncatedNote }
+            Announcer.announce("Discussion loaded. \(thread.comments.count) comments.")
+            isLoading = false
+            return
+        }
         do {
             blocks = try await FullTextService.fetchFullText(articleID: url.absoluteString,
                                                              url: url.absoluteString, feedText: "",

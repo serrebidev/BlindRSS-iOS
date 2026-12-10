@@ -1,0 +1,103 @@
+// Copyright (c) serrebidev and contributors
+// This file is part of BlindRSS
+// SPDX-License-Identifier: MIT
+
+import SwiftUI
+
+/// Complete discussion thread in the reader (issue #5): attributed
+/// posts and nested replies in reading order. Every comment is one
+/// accessibility element whose label announces author, text, and
+/// depth on every comment (the predictable choice), names the parent
+/// author when the parent is loaded, and calls out deleted-comment
+/// placeholders whose replies stay in place. Replies carry a
+/// VoiceOver custom action, "Jump to parent comment", which scrolls
+/// and moves focus to the parent — repeatable from deep in a thread
+/// all the way back up. No ScrollView of its own: it embeds in the
+/// reader's continuous scroll, and AccessibilityFocusState scrolls
+/// the focused element into view.
+struct DiscussionCommentsView: View {
+    let thread: Thread
+    @AccessibilityFocusState private var focusedCommentKey: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if !thread.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text(thread.title)
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityLabel(thread.title)
+            }
+            if !thread.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text(thread.body)
+                    .textSelection(.enabled)
+                    .accessibilityLabel("\(thread.author.isEmpty ? "Original post" : "Original post by \(thread.author)"): \(thread.body)")
+            }
+            ForEach(Array(thread.comments.enumerated()), id: \.offset) { index, comment in
+                commentView(comment, at: index)
+            }
+            if thread.truncated {
+                Text(ForumService.truncatedNote)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel(ForumService.truncatedNote)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Stable per-comment key for focus: the source ID when the
+    /// source carried one, else the position in reading order.
+    private func key(for comment: ForumService.ThreadLine, at index: Int) -> String {
+        comment.id.isEmpty ? "comment-\(index)" : "comment-\(comment.id)"
+    }
+
+    private func index(ofID id: String) -> Int? {
+        thread.comments.firstIndex { $0.id == id }
+    }
+
+    @ViewBuilder
+    private func commentView(_ comment: ForumService.ThreadLine, at index: Int) -> some View {
+        let parent = ForumService.parent(of: comment, in: thread)
+        let label = ForumService.spokenLabel(for: comment, in: thread)
+        VStack(alignment: .leading, spacing: 2) {
+            Text("\(comment.depth > 0 ? "Level \(comment.depth)" : "Top-level comment") · \(comment.author)")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            Text(comment.text)
+                .textSelection(.enabled)
+        }
+        .padding(.leading, CGFloat(min(comment.depth, 10)) * 16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .id(key(for: comment, at: index))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(label)
+        .accessibilityHint(parent.map { "Custom actions include Jump to parent comment, by \($0.author)." }
+            ?? (comment.parentID.isEmpty
+                ? "Top-level comment."
+                : "Its parent comment is not in the loaded part of this discussion."))
+        .accessibilityFocused($focusedCommentKey, equals: key(for: comment, at: index))
+        .modifier(JumpToParentModifier(parent: parent) {
+            guard let parent, let parentIndex = index(ofID: parent.id) else { return }
+            focusedCommentKey = key(for: parent, at: parentIndex)
+            Announcer.announce("Parent comment by \(parent.author), level \(parent.depth).")
+        })
+    }
+}
+
+/// Adds the "Jump to parent comment" custom action only when the
+/// parent comment is actually loaded, so a reply whose parent was
+/// cut by a cap offers no action that goes nowhere.
+private struct JumpToParentModifier: ViewModifier {
+    let parent: ForumService.ThreadLine?
+    let jump: () -> Void
+
+    func body(content: Content) -> some View {
+        if parent != nil {
+            content.accessibilityCustomAction("Jump to parent comment") {
+                jump()
+            }
+        } else {
+            content
+        }
+    }
+}
