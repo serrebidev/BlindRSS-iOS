@@ -150,6 +150,33 @@ enum HostedLoginError: LocalizedError {
     }
 }
 
+/// A hosted subscription failure the UI can speak as-is. Every case
+/// says the local library was left alone, because subscription writes
+/// are remote-first: nothing local changes until the server confirms
+/// (BlindRSS-iOS #8). No case carries a token.
+enum HostedSubscriptionError: LocalizedError {
+    case missingToken(String)
+    case wrongAccount(String)
+    case httpStatus(String, String, Int)
+    case notOnServer(String)
+    case unreadableFeedID(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .missingToken(let name):
+            return "The \(name) account on this device has no saved token, so nothing was changed. Sign in again under Online Account."
+        case .wrongAccount(let title):
+            return "\(title) belongs to a hosted account that is not the one signed in on this device, so nothing was changed."
+        case .httpStatus(let name, let action, let status):
+            return "\(name) could not \(action): HTTP \(status). Nothing was changed on this device."
+        case .notOnServer(let name):
+            return "\(name) accepted the request but the subscription does not appear on the server, so nothing was added on this device."
+        case .unreadableFeedID(let title):
+            return "The stored server identifier for \(title) cannot be read, so nothing was changed."
+        }
+    }
+}
+
 @MainActor
 final class HostedSync {
     private let session: URLSession
@@ -366,19 +393,16 @@ final class HostedSync {
     }
     private struct MFEnclosure: Decodable, Sendable { let url: String; let mime_type: String? }
 
-    func moveMinifluxFeed(_ feed: Feed, to title: String, config: HostedConfig) async throws -> String {
-        guard let id = Int(feed.id.dropFirst("miniflux:".count)) else { throw LibraryError.invalidURL }
+    /// Finds a Miniflux category by title (case-insensitive, like the
+    /// desktop) or creates it. Miniflux feeds always have a real
+    /// category, so "Uncategorized" is one too.
+    private func minifluxCategory(_ title: String, config: HostedConfig) async throws -> MFCat {
         let categories = try await request(config: config, path: "/v1/categories", decode: [MFCat].self)
-        let category: MFCat
         if let existing = categories.first(where: { $0.title.caseInsensitiveCompare(title) == .orderedSame }) {
-            category = existing
-        } else {
-            category = try await request(config: config, path: "/v1/categories", decode: MFCat.self,
-                                         method: "POST", body: ["title": title])
+            return existing
         }
-        let updated = try await request(config: config, path: "/v1/feeds/\(id)", decode: MFFeed.self,
-                                        method: "PUT", body: ["category_id": category.id])
-        return updated.category?.title ?? category.title
+        return try await request(config: config, path: "/v1/categories", decode: MFCat.self,
+                                 method: "POST", body: ["title": title])
     }
 
     /// Miniflux sync. The old version fetched entries feed by feed: with
@@ -394,7 +418,7 @@ final class HostedSync {
             let feedID = "miniflux:\(mfeed.id)"
             let category = mfeed.category?.title ?? Category.uncategorized
             if let existing = feedsByID[feedID] {
-                if existing.category != category { existing.category = category }
+                Self.reconcile(existing, title: mfeed.title, url: mfeed.feed_url, category: category)
             } else {
                 let feed = Feed(id: feedID, url: mfeed.feed_url, title: mfeed.title,
                                 category: category)
@@ -402,6 +426,10 @@ final class HostedSync {
                 feedsByID[feedID] = feed
             }
         }
+        // The list response above is one complete, decoded answer, so a
+        // feed missing from it was unsubscribed on the server (#8).
+        Self.pruneServerRemoved(config: config, serverIDs: Set(feeds.map { "miniflux:\($0.id)" }),
+                                feedsByID: &feedsByID, in: context)
         try context.save()
         announce("Found \(feeds.count) feeds. Fetching articles.")
 
@@ -412,12 +440,22 @@ final class HostedSync {
         // Per-feed article dictionaries, built once per sync: replaces a
         // linear scan of each feed's articles per entry.
         var articlesByFeedID: [String: [String: Article]] = [:]
+        // Deletion tombstones, loaded once (#9): hosted sync used to
+        // ignore them entirely, so even a soft-deleted article came
+        // back on the next sync.
+        let tombstones = DeletionTombstones.indexesByFeedID(in: context)
         while fetched < maxEntries {
             let page: MFEntries = try await request(
                 config: config,
                 path: "/v1/entries?order=published_at&direction=desc&limit=\(pageSize)&offset=\(fetched)",
                 decode: MFEntries.self)
             if page.entries.isEmpty { break }
+            let ambiguousByFeedID = Dictionary(
+                grouping: page.entries, by: { "miniflux:\($0.feed_id)" }
+            ).mapValues { entries in
+                DeletionTombstoneIndex.ambiguousURLs(
+                    entries.map { (id: "miniflux:\($0.id)", url: $0.url) })
+            }
             for entry in page.entries {
                 guard let feed = feedsByID["miniflux:\(entry.feed_id)"] else { continue }
                 if articlesByFeedID[feed.id] == nil {
@@ -426,6 +464,7 @@ final class HostedSync {
                     articlesByFeedID[feed.id] = dict
                 }
                 let articleID = "miniflux:\(entry.id)"
+                if tombstones[feed.id]?.suppressesID(articleID: articleID) == true { continue }
                 if let existing = articlesByFeedID[feed.id]?[articleID] {
                     // The server wins field by field, except a change
                     // this device still owes it (#7).
@@ -433,15 +472,9 @@ final class HostedSync {
                                    remoteFavorite: entry.starred)
                     continue
                 }
-                let article = Article(id: articleID, title: entry.title, url: entry.url,
-                                      content: entry.content ?? "", dateRaw: entry.published_at ?? "",
-                                      author: entry.author ?? "", isRead: entry.status == "read",
-                                      isFavorite: entry.starred,
-                                      mediaURL: entry.enclosures?.first?.url,
-                                      mediaType: entry.enclosures?.first?.mime_type, feed: feed)
-                article.date = entry.published_at.flatMap(FeedParser.parseDate)
-                feed.articles.append(article)
-                context.insert(article)
+                if tombstones[feed.id]?.suppressesURL(
+                    entry.url, ambiguous: ambiguousByFeedID[feed.id] ?? []) == true { continue }
+                let article = Self.insertMinifluxArticle(entry, into: feed, in: context)
                 articlesByFeedID[feed.id]?[articleID] = article
                 added += 1
             }
@@ -473,53 +506,323 @@ final class HostedSync {
     private func syncGReader(config: HostedConfig, in context: ModelContext) async throws -> Int {
         let subs: GRSubs = try await request(config: config, path: "/reader/api/0/subscription/list?output=json", decode: GRSubs.self)
         var feedsByID = fetchAllFeedsByID(in: context)
-        var added = 0
+        // Reconcile every subscription first: the list is one complete,
+        // decoded answer, so titles, categories, and server-side
+        // unsubscribes are settled before any per-feed fetch can fail (#8).
+        // Deletion tombstones, loaded once (#9), as in Miniflux sync.
+        let tombstones = DeletionTombstones.indexesByFeedID(in: context)
         for sub in subs.subscriptions {
             let feedID = "greader:\(config.kind.rawValue):\(sub.id)"
-            let feed: Feed
+            let category = sub.categories?.first?.label ?? Category.uncategorized
             if let existing = feedsByID[feedID] {
-                feed = existing
+                Self.reconcile(existing, title: sub.title, url: sub.url ?? "", category: category)
             } else {
-                feed = Feed(id: feedID, url: sub.url ?? "", title: sub.title,
-                            category: sub.categories?.first?.label ?? Category.uncategorized)
+                let feed = Feed(id: feedID, url: sub.url ?? "", title: sub.title, category: category)
                 context.insert(feed)
                 feedsByID[feedID] = feed
             }
-            var knownByID: [String: Article] = [:]
-            for article in feed.articles { knownByID[article.id] = article }
-            let encoded = sub.id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? sub.id
-            let items: GRItems = try await request(config: config, path: "/reader/api/0/stream/contents/\(encoded)?n=50&output=json", decode: GRItems.self)
-            for item in items.items ?? [] {
-                let articleID = "greader:\(config.kind.rawValue):\(item.id)"
-                let cats = item.categories ?? []
-                let remoteRead = cats.contains(where: { $0.hasSuffix("/state/com.google/read") })
-                let remoteFavorite = cats.contains(where: { $0.hasSuffix("/state/com.google/starred") })
-                if let existing = knownByID[articleID] {
-                    // Existing items used to be skipped, so a change
-                    // made on the web or desktop never arrived (#7).
-                    // The server wins field by field, except a change
-                    // this device still owes it.
-                    Self.reconcile(existing, remoteRead: remoteRead,
-                                   remoteFavorite: remoteFavorite)
-                    continue
-                }
-                let link = item.canonical?.first?.href ?? item.alternate?.first?.href ?? ""
-                let article = Article(id: articleID, title: item.title ?? "Untitled", url: link,
-                                      content: item.content?.content ?? item.summary?.content ?? "",
-                                      date: item.published.map { Date(timeIntervalSince1970: TimeInterval($0)) },
-                                      author: item.author ?? "",
-                                      isRead: remoteRead, isFavorite: remoteFavorite,
-                                      mediaURL: item.enclosure?.first?.href,
-                                      mediaType: item.enclosure?.first?.type, feed: feed)
-                feed.articles.append(article)
-                context.insert(article)
-                knownByID[articleID] = article
-                added += 1
-            }
+        }
+        Self.pruneServerRemoved(config: config,
+                                serverIDs: Set(subs.subscriptions.map { "greader:\(config.kind.rawValue):\($0.id)" }),
+                                feedsByID: &feedsByID, in: context)
+        try context.save()
+        var added = 0
+        for sub in subs.subscriptions {
+            guard let feed = feedsByID["greader:\(config.kind.rawValue):\(sub.id)"] else { continue }
+            added += try await importGReaderItems(streamID: sub.id, config: config, into: feed, tombstones: tombstones[feed.id], in: context)
         }
         try context.save()
         announce("Hosted sync complete. \(added) new articles.")
         return added
+    }
+
+    /// One Google Reader stream into its feed: deletion tombstones
+    /// suppress deleted articles by id and, for re-adds, by link (#9);
+    /// known articles reconcile read and favorite state with the
+    /// server, except a change this device still owes it (#7); the
+    /// rest are inserted. Returns how many were added.
+    private func importGReaderItems(streamID: String, config: HostedConfig,
+                                    into feed: Feed,
+                                    tombstones: DeletionTombstoneIndex? = nil,
+                                    in context: ModelContext) async throws -> Int {
+        var knownByID: [String: Article] = [:]
+        for article in feed.articles { knownByID[article.id] = article }
+        let encoded = streamID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? streamID
+        let items: GRItems = try await request(config: config, path: "/reader/api/0/stream/contents/\(encoded)?n=50&output=json", decode: GRItems.self)
+        let batch = items.items ?? []
+        let ambiguousURLs = DeletionTombstoneIndex.ambiguousURLs(batch.map {
+            (id: "greader:\(config.kind.rawValue):\($0.id)",
+             url: $0.canonical?.first?.href ?? $0.alternate?.first?.href ?? "")
+        })
+        var added = 0
+        for item in batch {
+            let articleID = "greader:\(config.kind.rawValue):\(item.id)"
+            // A deleted article stays deleted (#9), checked before
+            // reconciliation so sync can neither resurrect it nor
+            // touch its state.
+            if tombstones?.suppressesID(articleID: articleID) == true { continue }
+            let cats = item.categories ?? []
+            let remoteRead = cats.contains(where: { $0.hasSuffix("/state/com.google/read") })
+            let remoteFavorite = cats.contains(where: { $0.hasSuffix("/state/com.google/starred") })
+            if let existing = knownByID[articleID] {
+                Self.reconcile(existing, remoteRead: remoteRead,
+                               remoteFavorite: remoteFavorite)
+                continue
+            }
+            let link = item.canonical?.first?.href ?? item.alternate?.first?.href ?? ""
+            // Re-adds only (#9): an upstream id change for the same
+            // link must not resurrect a deleted article, while a live
+            // article sharing a link keeps reconciling above.
+            if tombstones?.suppressesURL(link, ambiguous: ambiguousURLs) == true { continue }
+            let article = Article(id: articleID, title: item.title ?? "Untitled", url: link,
+                                  content: item.content?.content ?? item.summary?.content ?? "",
+                                  date: item.published.map { Date(timeIntervalSince1970: TimeInterval($0)) },
+                                  author: item.author ?? "",
+                                  isRead: remoteRead, isFavorite: remoteFavorite,
+                                  mediaURL: item.enclosure?.first?.href,
+                                  mediaType: item.enclosure?.first?.type, feed: feed)
+            feed.articles.append(article)
+            context.insert(article)
+            knownByID[articleID] = article
+            added += 1
+        }
+        return added
+    }
+
+    private static func insertMinifluxArticle(_ entry: MFEntry, into feed: Feed,
+                                              in context: ModelContext) -> Article {
+        let article = Article(id: "miniflux:\(entry.id)", title: entry.title, url: entry.url,
+                              content: entry.content ?? "", dateRaw: entry.published_at ?? "",
+                              author: entry.author ?? "", isRead: entry.status == "read",
+                              isFavorite: entry.starred,
+                              mediaURL: entry.enclosures?.first?.url,
+                              mediaType: entry.enclosures?.first?.mime_type, feed: feed)
+        article.date = entry.published_at.flatMap(FeedParser.parseDate)
+        feed.articles.append(article)
+        context.insert(article)
+        return article
+    }
+
+    // MARK: Subscription management (#8)
+
+    /// The server owns a hosted feed's title, URL, and category. A
+    /// title the user customized before subscription edits went through
+    /// the provider is the one local exception: it stays until they
+    /// save Feed Properties, which pushes it to the server.
+    private static func reconcile(_ feed: Feed, title: String, url: String, category: String) {
+        if !feed.titleIsCustom, feed.title != title { feed.title = title }
+        if !url.isEmpty, feed.url != url { feed.url = url }
+        if feed.category != category { feed.category = category }
+    }
+
+    /// Id prefix of every feed mirrored from this account.
+    nonisolated static func accountPrefix(for config: HostedConfig) -> String {
+        config.kind == .miniflux ? "miniflux:" : "greader:\(config.kind.rawValue):"
+    }
+
+    nonisolated static func minifluxID(feedID: String) -> Int? {
+        guard feedID.hasPrefix("miniflux:") else { return nil }
+        return Int(feedID.dropFirst("miniflux:".count))
+    }
+
+    /// The provider stream id ("feed/https://...") inside a mirrored
+    /// Google Reader feed id, only for the account it came from.
+    nonisolated static func gReaderStreamID(feedID: String, kind: HostedProviderKind) -> String? {
+        let prefix = "greader:\(kind.rawValue):"
+        guard kind != .miniflux, feedID.hasPrefix(prefix) else { return nil }
+        let stream = String(feedID.dropFirst(prefix.count))
+        return stream.isEmpty ? nil : stream
+    }
+
+    /// Removes this account's feeds a complete server list no longer
+    /// carries. Never on an empty list (a 200 with nothing in it is not
+    /// evidence a whole library was unsubscribed), never another
+    /// account's or a local feed, and never a feed holding favorites
+    /// or downloads: those are the user's data, kept on the device
+    /// even though the server dropped the subscription.
+    private static func pruneServerRemoved(config: HostedConfig, serverIDs: Set<String>,
+                                           feedsByID: inout [String: Feed], in context: ModelContext) {
+        guard !serverIDs.isEmpty else { return }
+        let prefix = accountPrefix(for: config)
+        for (id, feed) in feedsByID where id.hasPrefix(prefix) && !serverIDs.contains(id) {
+            guard !feed.articles.contains(where: { $0.isFavorite || $0.localFileName != nil }) else { continue }
+            // Tombstones go with the feed (#9): a server-side
+            // unsubscribe ends the deletion record just as a local
+            // one does, and rows are never orphaned.
+            let feedID = feed.id
+            let tombstones = (try? context.fetch(FetchDescriptor<DeletedArticle>(
+                predicate: #Predicate { $0.feedID == feedID }))) ?? []
+            for tombstone in tombstones { context.delete(tombstone) }
+            context.delete(feed)
+            feedsByID[id] = nil
+        }
+    }
+
+    /// Google Reader subscription/edit form (desktop providers/
+    /// theoldreader.py, bazqux.py, inoreader.py). Category is a label
+    /// added with `a` and removed with `r`; the desktop add path sends
+    /// it as `t`, which is the title field, so that bug is not copied.
+    /// Uncategorized means no label.
+    nonisolated static func subscriptionEditForm(streamID: String, action: String,
+                                                 title: String? = nil,
+                                                 addCategory: String? = nil,
+                                                 removeCategory: String? = nil) -> [String: String] {
+        var form = ["s": streamID, "ac": action]
+        if let title { form["t"] = title }
+        if let addCategory, !addCategory.isEmpty, addCategory != Category.uncategorized {
+            form["a"] = "user/-/label/\(addCategory)"
+        }
+        if let removeCategory, !removeCategory.isEmpty, removeCategory != Category.uncategorized {
+            form["r"] = "user/-/label/\(removeCategory)"
+        }
+        return form
+    }
+
+    private struct MFFeedCreated: Decodable, Sendable { let feed_id: Int }
+
+    /// Subscribes on the active provider, then mirrors what the server
+    /// actually holds. A failure at any step before the mirror leaves
+    /// the local library untouched; articles are best-effort after the
+    /// subscription is confirmed, since the next sync brings them.
+    func subscribe(urlString: String, category: String, config: HostedConfig,
+                   in context: ModelContext) async throws -> Feed {
+        guard !config.token.isEmpty else { throw HostedSubscriptionError.missingToken(config.kind.title) }
+        let wanted = category.isEmpty ? Category.uncategorized : category
+        do {
+            if config.kind == .miniflux {
+                return try await subscribeMiniflux(urlString: urlString, category: wanted, config: config, in: context)
+            }
+            return try await subscribeGReader(urlString: urlString, category: wanted, config: config, in: context)
+        } catch LibraryError.httpStatus(let status) {
+            throw HostedSubscriptionError.httpStatus(config.kind.title, "subscribe to that feed", status)
+        }
+    }
+
+    private func subscribeMiniflux(urlString: String, category: String, config: HostedConfig,
+                                   in context: ModelContext) async throws -> Feed {
+        let mcategory = try await minifluxCategory(category, config: config)
+        let mfeed: MFFeed
+        do {
+            let created = try await request(config: config, path: "/v1/feeds", decode: MFFeedCreated.self,
+                                            method: "POST",
+                                            body: ["feed_url": urlString, "category_id": mcategory.id])
+            mfeed = try await request(config: config, path: "/v1/feeds/\(created.feed_id)", decode: MFFeed.self)
+        } catch LibraryError.httpStatus(let status) where status == 400 {
+            // Miniflux refuses a feed the account already has. That is a
+            // subscription, not an error, when the server list proves it.
+            let feeds = try await request(config: config, path: "/v1/feeds", decode: [MFFeed].self)
+            guard let existing = feeds.first(where: { $0.feed_url == urlString }) else {
+                throw HostedSubscriptionError.httpStatus(config.kind.title, "subscribe to that feed", status)
+            }
+            mfeed = existing
+        } catch LibraryError.httpStatus(let status) {
+            throw HostedSubscriptionError.httpStatus(config.kind.title, "subscribe to that feed", status)
+        }
+        let feedID = "miniflux:\(mfeed.id)"
+        if let existing = fetchAllFeedsByID(in: context)[feedID] { return existing }
+        let feed = Feed(id: feedID, url: mfeed.feed_url, title: mfeed.title,
+                        category: mfeed.category?.title ?? category)
+        context.insert(feed)
+        if let entries = try? await request(config: config, path: "/v1/feeds/\(mfeed.id)/entries?order=published_at&direction=desc&limit=50",
+                                            decode: MFEntries.self) {
+            for entry in entries.entries { _ = Self.insertMinifluxArticle(entry, into: feed, in: context) }
+        }
+        try context.save()
+        return feed
+    }
+
+    private func subscribeGReader(urlString: String, category: String, config: HostedConfig,
+                                  in context: ModelContext) async throws -> Feed {
+        let streamID = "feed/\(urlString)"
+        try await postSubscriptionEdit(config: config, action: "subscribe to that feed",
+                                       form: Self.subscriptionEditForm(streamID: streamID, action: "subscribe",
+                                                                       addCategory: category))
+        // The edit endpoint answers a bare OK even for some refusals, so
+        // the subscription list is the evidence, not the status code.
+        let subs: GRSubs = try await request(config: config, path: "/reader/api/0/subscription/list?output=json", decode: GRSubs.self)
+        guard let sub = subs.subscriptions.first(where: { $0.id == streamID || $0.url == urlString }) else {
+            throw HostedSubscriptionError.notOnServer(config.kind.title)
+        }
+        let feedID = "greader:\(config.kind.rawValue):\(sub.id)"
+        if let existing = fetchAllFeedsByID(in: context)[feedID] { return existing }
+        let feed = Feed(id: feedID, url: sub.url ?? urlString, title: sub.title,
+                        category: sub.categories?.first?.label ?? Category.uncategorized)
+        context.insert(feed)
+        _ = try? await importGReaderItems(streamID: sub.id, config: config, into: feed, in: context)
+        try context.save()
+        return feed
+    }
+
+    /// Unsubscribes on the server only. The caller deletes the local
+    /// mirror after this returns, so a remote failure can never cascade
+    /// away the feed's articles.
+    func unsubscribe(_ feed: Feed, config: HostedConfig) async throws {
+        guard !config.token.isEmpty else { throw HostedSubscriptionError.missingToken(config.kind.title) }
+        if config.kind == .miniflux {
+            guard let id = Self.minifluxID(feedID: feed.id) else {
+                throw HostedSubscriptionError.unreadableFeedID(feed.title)
+            }
+            do {
+                _ = try await perform(config: config, path: "/v1/feeds/\(id)", method: "DELETE")
+            } catch LibraryError.httpStatus(let status) where status != 404 {
+                // 404 means the server already dropped it: unsubscribed.
+                throw HostedSubscriptionError.httpStatus(config.kind.title, "unsubscribe \(feed.title)", status)
+            }
+            return
+        }
+        guard let streamID = Self.gReaderStreamID(feedID: feed.id, kind: config.kind) else {
+            throw HostedSubscriptionError.unreadableFeedID(feed.title)
+        }
+        try await postSubscriptionEdit(config: config, action: "unsubscribe \(feed.title)",
+                                       form: Self.subscriptionEditForm(streamID: streamID, action: "unsubscribe"))
+    }
+
+    /// Pushes a title and/or category change to the server and returns
+    /// what to store locally (the server's own answer for Miniflux).
+    /// Feed URL edits are not offered: no Google Reader provider
+    /// supports them and the properties screen shows the URL read-only.
+    func updateSubscription(_ feed: Feed, title: String, category: String,
+                            forceTitle: Bool = false, config: HostedConfig) async throws -> (title: String, category: String) {
+        guard !config.token.isEmpty else { throw HostedSubscriptionError.missingToken(config.kind.title) }
+        let wanted = category.isEmpty ? Category.uncategorized : category
+        if config.kind == .miniflux {
+            guard let id = Self.minifluxID(feedID: feed.id) else {
+                throw HostedSubscriptionError.unreadableFeedID(feed.title)
+            }
+            var body: [String: Any] = [:]
+            if title != feed.title || forceTitle { body["title"] = title }
+            if wanted != feed.category { body["category_id"] = try await minifluxCategory(wanted, config: config).id }
+            guard !body.isEmpty else { return (feed.title, feed.category) }
+            do {
+                let updated = try await request(config: config, path: "/v1/feeds/\(id)", decode: MFFeed.self,
+                                                method: "PUT", body: body)
+                return (updated.title, updated.category?.title ?? wanted)
+            } catch LibraryError.httpStatus(let status) {
+                throw HostedSubscriptionError.httpStatus(config.kind.title, "save \(feed.title)", status)
+            }
+        }
+        guard let streamID = Self.gReaderStreamID(feedID: feed.id, kind: config.kind) else {
+            throw HostedSubscriptionError.unreadableFeedID(feed.title)
+        }
+        guard title != feed.title || forceTitle || wanted != feed.category else { return (feed.title, feed.category) }
+        try await postSubscriptionEdit(
+            config: config, action: "save \(feed.title)",
+            form: Self.subscriptionEditForm(streamID: streamID, action: "edit",
+                                            title: title != feed.title || forceTitle ? title : nil,
+                                            addCategory: wanted != feed.category ? wanted : nil,
+                                            removeCategory: wanted != feed.category ? feed.category : nil))
+        return (title, wanted)
+    }
+
+    private func postSubscriptionEdit(config: HostedConfig, action: String,
+                                      form: [String: String]) async throws {
+        do {
+            _ = try await perform(config: config, path: "/reader/api/0/subscription/edit",
+                                  method: "POST",
+                                  form: form.keys.sorted().map { ($0, form[$0] ?? "") })
+        } catch LibraryError.httpStatus(let status) {
+            throw HostedSubscriptionError.httpStatus(config.kind.title, action, status)
+        }
     }
 
     // MARK: Credential sign-in (The Old Reader, BazQux)

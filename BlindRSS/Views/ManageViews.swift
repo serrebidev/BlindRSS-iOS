@@ -10,7 +10,10 @@ import SwiftUI
 /// Every row mirrors touch swipes with VoiceOver actions.
 struct DeletedArticlesView: View {
     @Environment(\.modelContext) private var context
-    @Query(sort: \DeletedArticle.deletedAt, order: .reverse) private var deleted: [DeletedArticle]
+    // Permanently deleted rows stay in the store as refresh tombstones
+    // (#9); the recoverable bin shows only soft deletes.
+    @Query(filter: #Predicate<DeletedArticle> { $0.purged == false },
+           sort: \DeletedArticle.deletedAt, order: .reverse) private var deleted: [DeletedArticle]
     @State private var store = LibraryStore()
 
     var body: some View {
@@ -546,6 +549,8 @@ struct FeedEditView: View {
     @State private var title: String = ""
     @State private var category: String = ""
     @State private var isRefreshing = false
+    @State private var isSaving = false
+    @State private var errorMessage: String?
 
     var body: some View {
         NavigationStack {
@@ -555,14 +560,21 @@ struct FeedEditView: View {
                     Button("Reset Title") {
                         // Desktop Feed Properties: restore the title the
                         // feed publishes and let refresh maintain it.
-                        feed.titleIsCustom = false
                         Task {
                             if let url = URL(string: feed.url),
                                let parsed = try? await LibraryStore().fetchFeed(at: url) {
                                 title = parsed.title
-                                feed.title = parsed.title
-                                try? context.save()
-                                Announcer.announce("Title reset to \(parsed.title).")
+                                if feed.isHosted {
+                                    // The server owns this title (#8):
+                                    // Save sends it, a local write here
+                                    // would be undone by the next sync.
+                                    Announcer.announce("Title reset to \(parsed.title). Save to send it to the server.")
+                                } else {
+                                    feed.titleIsCustom = false
+                                    feed.title = parsed.title
+                                    try? context.save()
+                                    Announcer.announce("Title reset to \(parsed.title).")
+                                }
                             }
                         }
                     }
@@ -592,6 +604,13 @@ struct FeedEditView: View {
                             .accessibilityLabel("Feed description: \(description)")
                     } header: { Text("Description").accessibilityAddTraits(.isHeader) }
                 }
+                if let errorMessage {
+                    Section {
+                        Text(errorMessage)
+                            .foregroundStyle(.red)
+                            .accessibilityLabel("Error: \(errorMessage)")
+                    }
+                }
                 Section {
                     Text(feed.url).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                         .accessibilityLabel("Feed URL \(feed.url)")
@@ -601,13 +620,26 @@ struct FeedEditView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
-                        if feed.title != title { feed.title = title; feed.titleIsCustom = true }
-                        feed.category = category
-                        try? context.save()
-                        Announcer.announce("Saved \(feed.title).")
-                        dismiss()
+                    Button(isSaving ? "Saving" : "Save") {
+                        Task {
+                            isSaving = true
+                            errorMessage = nil
+                            do {
+                                // Hosted feeds save on the server first
+                                // (#8); on failure this screen stays
+                                // open with the library unchanged.
+                                try await store.updateFeed(feed, title: title,
+                                                           category: category, in: context)
+                                Announcer.announce("Saved \(feed.title).")
+                                dismiss()
+                            } catch {
+                                errorMessage = error.localizedDescription
+                                Announcer.announce("Could not save. \(error.localizedDescription)")
+                            }
+                            isSaving = false
+                        }
                     }
+                    .disabled(isSaving)
                 }
             }
             .onAppear { title = feed.title; category = feed.category }
