@@ -38,9 +38,9 @@ jobs:
             -destination "platform=iOS Simulator,id=$DEVICE" \
             CODE_SIGNING_ALLOWED=NO test 2>&1 | tee test.log | tail -60 || {
               # Compiler errors scroll out of the tail above; list them.
-              grep -E ": error: " test.log | sort -u | head -50
+              grep -E ": error: " test.log | sort -u | head -50 || true
               echo "== failing tests =="
-              grep -E "Test case .* failed|XCTAssert|failed -|threw error|Fatal error|Crash|TEST FAILED|Failing tests:" -A3 test.log | head -200; exit 1; }
+              grep -E "Test case .* failed|XCTAssert|failed -|threw error|Fatal error|Crash|TEST FAILED|Failing tests:" -A3 test.log | head -300 || true; exit 1; }
           # Skips scroll out of the tail too, and a skipped accessibility
           # test must never look like a pass (issue #62).
           echo "Skipped tests:"; grep -E "Test case .* skipped" test.log || echo "  none"
