@@ -137,7 +137,7 @@ enum YouTubeService {
             guard let base = dict["baseUrl"] as? String, !base.isEmpty else { return nil }
             let language = (dict["languageCode"] as? String) ?? ""
             let translated = URL(string: base).flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?
-                .queryItems.first(where: { $0.name == "tlang" })?.value
+                .queryItems?.first(where: { $0.name == "tlang" })?.value
             return CaptionTrack(baseURL: base, languageCode: language,
                                 kind: (dict["kind"] as? String) ?? "",
                                 name: runsText(dict["name"]),

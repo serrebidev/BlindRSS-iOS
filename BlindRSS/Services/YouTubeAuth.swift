@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 import Foundation
+import Observation
 import Security
 
 /// YouTube account sign-in (0.1.14), from the SmartTube source audit

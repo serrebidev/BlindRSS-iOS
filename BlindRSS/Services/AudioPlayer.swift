@@ -5,6 +5,7 @@
 import AVFoundation
 import Foundation
 import MediaPlayer
+import Observation
 
 /// Podcast/video playback. The iOS counterpart of the desktop VLC player
 /// (gui/player.py): play/pause, seek, speed, chapters, play queue, resume.
