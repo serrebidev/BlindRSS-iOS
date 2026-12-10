@@ -19,6 +19,11 @@ final class AudioPlayer {
     private(set) var currentTime: TimeInterval = 0
     private(set) var duration: TimeInterval = 0
     private(set) var currentTitle = ""
+    /// The Cast device owning playback right now, if any (issue #21).
+    /// While set, Play/Pause, seek, and stop route to the receiver and
+    /// the position shown here follows its status.
+    private(set) var castDeviceName: String?
+    var isCasting: Bool { castDeviceName != nil }
     var rate: Float = 1.0 {
         didSet { if isPlaying { applyRate() } }
     }
@@ -212,9 +217,18 @@ final class AudioPlayer {
             if start > 0 { Announcer.announce("Resuming at \(Self.formatTime(start)).") }
         }
         lastSavedPosition = start
-        // Downloaded episodes play from disk (offline, no network).
+        // While a Cast session is up, a newly chosen episode goes to
+        // the receiver at its resume position instead of this device.
+        if CastService.handoffNewArticle(article, position: start) { return }
+        playOnThisDevice(article: article, resumeAt: start)
+    }
+
+    /// Local playback of an episode at a position: downloaded file
+    /// first (offline, no network), then the media URL. Cast handoff
+    /// failures also land here, so a failed cast still plays locally.
+    func playOnThisDevice(article: Article, resumeAt: TimeInterval = 0) {
         if let local = DownloadService.localURL(for: article) {
-            playURL(local, article: article, resumeAt: start)
+            playURL(local, article: article, resumeAt: resumeAt)
             return
         }
         guard let media = article.mediaURL, let url = URL(string: media) else {
@@ -224,7 +238,7 @@ final class AudioPlayer {
             Announcer.announce("This episode has no playable audio.")
             return
         }
-        playURL(url, article: article, resumeAt: start)
+        playURL(url, article: article, resumeAt: resumeAt)
     }
 
     private func playURL(_ url: URL, article: Article, resumeAt: TimeInterval = 0) {
@@ -276,6 +290,9 @@ final class AudioPlayer {
     }
 
     func togglePlayPause() {
+        // While casting, the receiver owns playback: Play/Pause here
+        // drives it, and its polled status replaces local position.
+        if CastService.routePlayPause() { return }
         guard player.currentItem != nil else { return }
         if isPlaying {
             player.pause()
@@ -293,6 +310,9 @@ final class AudioPlayer {
 
     func stop() {
         saveProgress()
+        // An explicit stop while casting stops the receiver too,
+        // then unloads the local item as before.
+        _ = CastService.routeStop()
         player.pause()
         player.replaceCurrentItem(with: nil)
         isPlaying = false
@@ -303,6 +323,12 @@ final class AudioPlayer {
     }
 
     func seek(to seconds: TimeInterval) {
+        // While casting, seeks go to the receiver (issue #21).
+        if CastService.routeSeek(to: seconds) { return }
+        seekLocal(to: seconds)
+    }
+
+    private func seekLocal(to seconds: TimeInterval) {
         let clamped = max(0, min(seconds, duration > 0 ? duration : seconds))
         player.seek(to: CMTime(seconds: clamped, preferredTimescale: 600)) { [weak self] _ in
             Task { @MainActor in self?.currentTime = clamped }
@@ -310,6 +336,98 @@ final class AudioPlayer {
     }
 
     func seek(by delta: TimeInterval) { seek(to: currentTime + delta) }
+
+    // MARK: Google Cast mirror (issue #21, driven by CastService)
+
+    func setCastState(deviceName: String?) {
+        castDeviceName = deviceName
+    }
+
+    /// Local pause once the receiver confirms a same-episode handoff.
+    /// The item stays loaded so a later session end can resume it in
+    /// place; only the receiver makes sound from here on.
+    func pauseForCastHandoff() {
+        player.pause()
+        isPlaying = false
+        updateNowPlaying()
+    }
+
+    /// Swaps the local mirror to a newly cast episode. The old local
+    /// item is unloaded; receiver status drives position from here,
+    /// and `restoreLocalPosition` reloads this episode paused.
+    func beginCastItem(article: Article, position: TimeInterval) {
+        currentArticle = article
+        currentTitle = article.title
+        sponsorSegments = []
+        lastSkippedSegmentEnd = -1
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        statusObservation = nil
+        isPlaying = false
+        duration = 0
+        currentTime = CastPosition.clamped(position, duration: 0)
+        updateNowPlaying()
+    }
+
+    /// Mirrors receiver status into the shown position and progress,
+    /// saving through the same 15-second saver as local playback.
+    func syncCastStatus(position: TimeInterval, duration: TimeInterval,
+                        isPlaying: Bool) {
+        if duration.isFinite, duration > 0 { self.duration = duration }
+        currentTime = CastPosition.clamped(position, duration: self.duration)
+        self.isPlaying = isPlaying
+        if let article = currentArticle,
+           abs(currentTime - lastSavedPosition) >= 15 {
+            lastSavedPosition = currentTime
+            positionSaver?(article.id, currentTime,
+                           self.duration > 0 ? self.duration : nil, false, article.title)
+        }
+        updateNowPlaying()
+    }
+
+    /// Returns playback to this device after a cast ends or fails:
+    /// seek the still-loaded item, or reload this episode paused
+    /// when the local item was swapped out for the receiver.
+    func restoreLocalPosition(_ seconds: TimeInterval) {
+        let target = CastPosition.clamped(seconds, duration: duration)
+        if player.currentItem != nil {
+            seekLocal(to: target)
+            currentTime = target
+        } else if let article = currentArticle {
+            loadPausedItem(for: article, at: target)
+        } else {
+            currentTime = target
+        }
+        isPlaying = false
+        updateNowPlaying()
+    }
+
+    private func loadPausedItem(for article: Article, at position: TimeInterval) {
+        let url = DownloadService.localURL(for: article)
+            ?? article.mediaURL.flatMap { URL(string: $0) }
+        guard let url else {
+            currentTime = position
+            return
+        }
+        let item = AVPlayerItem(url: url)
+        player.replaceCurrentItem(with: item)
+        statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if item.status == .readyToPlay {
+                    self.duration = item.duration.seconds.isFinite ? item.duration.seconds : 0
+                    self.seekLocal(to: position)
+                    self.currentTime = position
+                    self.isPlaying = false
+                    self.updateNowPlaying()
+                } else if item.status == .failed {
+                    self.isPlaying = false
+                    self.updateNowPlaying()
+                }
+            }
+        }
+        currentTime = position
+    }
 
     /// Parse a "jump to time" entry into seconds: plain seconds ("90"),
     /// mm:ss ("1:23") or h:mm:ss ("1:23:45"). Nil on invalid input.
@@ -329,7 +447,13 @@ final class AudioPlayer {
 
     func setRate(_ newRate: Float) {
         rate = min(4.0, max(0.5, (newRate * 100).rounded() / 100))
-        Announcer.announce("Speed \(formattedRate).")
+        if CastService.isCasting {
+            // The receiver keeps its own playback rate; this speed
+            // applies when playback returns to this device.
+            Announcer.announce("Speed \(formattedRate) will apply on this device. Cast playback speed is set on the receiver.")
+        } else {
+            Announcer.announce("Speed \(formattedRate).")
+        }
     }
 
     /// Plays at the chosen speed, or fast through silence. The desktop seeks
