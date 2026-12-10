@@ -145,9 +145,30 @@ check("63 recovery URL keeps public path and port",
       RecoveryPolicy.sanitizedURL("https://example.com:8443/a/b?x=1") == "https://example.com:8443/a/b")
 for bad in ["https://192.168.1.10/story?x=1", "https://10.0.0.5/story", "https://172.16.3.4/story",
             "https://127.0.0.1/story", "https://169.254.1.1/story", "http://localhost/story?x=1",
-            "https://printer.local/story", "file:///etc/passwd", "https://[::1]/story"] {
+            "https://printer.local/story", "file:///etc/passwd", "https://[::1]/story",
+            "http://localhost./story", "https://printer.local./story", "http://app.localhost/story",
+            "http://nas/story", "http://nas./story", "https://1.2.3.999/story",
+            "https://2130706433/story"] {
     check("63 recovery refuses non-public \(bad)", RecoveryPolicy.sanitizedURL(bad) == nil)
 }
+check("63 recovery URL strips embedded credentials",
+      RecoveryPolicy.sanitizedURL("https://reader:hunter2@example.com:8443/story?x=1#top") == "https://example.com:8443/story")
+check("63 recovery URL strips a lone user",
+      RecoveryPolicy.sanitizedURL("https://reader@example.com/story") == "https://example.com/story")
+check("63 recovery keeps a public trailing-dot host",
+      RecoveryPolicy.sanitizedURL("https://example.com./story") != nil)
+let gatePadding = "<script>" + String(repeating: "var x = 1; ", count: 8_000) + "</script>"
+let largeChallenge = "<html><head>" + gatePadding + "</head><body>"
+    + "<script>AwsWafIntegration.getToken();</script>"
+    + "<div id=\"challenge-container\">Please wait while we verify you are not a robot.</div>"
+    + "</body></html>"
+check("63 large challenge page is over the old size bar", largeChallenge.utf8.count > 60_000)
+check("63 large challenge page is still gated", FetchFallbacks.looksGated(largeChallenge))
+let largeStory = String(repeating: "<p>The council voted on Tuesday to rebuild the harbour "
+                        + "wall after the winter storms, and work begins in the spring.</p>\n", count: 40)
+let largeArticle = "<html><head>" + gatePadding + "<script>AwsWafIntegration.getToken();</script>"
+    + "</head><body><article>" + largeStory + "</article></body></html>"
+check("63 large article with a security script is not gated", !FetchFallbacks.looksGated(largeArticle))
 check("63 deadline expires", FullTextDeadline(limit: 5, start: Date(timeIntervalSinceNow: -10)).isExpired)
 check("63 deadline has time left", !FullTextDeadline(limit: 90).isExpired)
 check("63 deadline remaining is bounded", FullTextDeadline(limit: 5, start: Date(timeIntervalSinceNow: -10)).remaining() == 0)

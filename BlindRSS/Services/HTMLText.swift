@@ -1520,16 +1520,23 @@ struct FullTextDeadline {
 }
 
 /// Which article URLs may be sent to a third-party recovery service at
-/// all, and in what form (issue #63): public http(s) URLs only, with the
-/// query and fragment removed - tracking parameters and signed tokens in
-/// a query string are the article reader's business, not a stranger's.
+/// all, and in what form (issue #63): public http(s) URLs only, with any
+/// embedded credentials, the query and the fragment removed - a
+/// user/password, tracking parameters and signed tokens in a URL are the
+/// article reader's business, not a stranger's.
 enum RecoveryPolicy {
     static func isPublicURL(_ url: String) -> Bool {
         guard let parsed = URL(string: url), let scheme = parsed.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
-              let host = parsed.host?.lowercased(), !host.isEmpty else { return false }
-        if host == "localhost" || host.hasSuffix(".local") || host.hasSuffix(".lan")
-            || host.hasSuffix(".home") || host.hasSuffix(".internal") { return false }
+              let rawHost = parsed.host?.lowercased() else { return false }
+        // A trailing dot is the same host (localhost., printer.local.),
+        // so it must not slip past the checks below.
+        var host = rawHost
+        while host.hasSuffix(".") { host.removeLast() }
+        guard !host.isEmpty else { return false }
+        if host == "localhost" || host.hasSuffix(".localhost") || host.hasSuffix(".local")
+            || host.hasSuffix(".lan") || host.hasSuffix(".home")
+            || host.hasSuffix(".internal") { return false }
         if let ip = ipv4(host) {
             switch ip[0] {
             case 0, 10, 127: return false
@@ -1544,13 +1551,19 @@ enum RecoveryPolicy {
             return !(host.hasPrefix("::1") || host.hasPrefix("fe8") || host.hasPrefix("fe9")
                      || host.hasPrefix("fea") || host.hasPrefix("feb") || host.hasPrefix("fc") || host.hasPrefix("fd"))
         }
-        return true
+        // Digits and dots that are not a valid IPv4 address (1.2.3.999,
+        // 2130706433) are address spellings, not public names, and a
+        // single label (http://nas/story) is an intranet name.
+        if host.allSatisfy({ $0.isNumber || $0 == "." }) { return false }
+        return host.contains(".")
     }
 
     /// The URL as a recovery service may see it: scheme, host, port and
     /// path only - or nil when the URL is not public at all.
     static func sanitizedURL(_ url: String) -> String? {
         guard isPublicURL(url), var parts = URLComponents(string: url) else { return nil }
+        parts.user = nil
+        parts.password = nil
         parts.query = nil
         parts.fragment = nil
         return parts.url?.absoluteString
@@ -1560,7 +1573,9 @@ enum RecoveryPolicy {
         let pieces = host.split(separator: ".")
         guard pieces.count == 4 else { return nil }
         let values = pieces.map { Int($0) }
-        return values.allSatisfy { $0 != nil } ? values.map { $0! } : nil
+        guard values.allSatisfy({ $0 != nil }) else { return nil }
+        let octets = values.map { $0! }
+        return octets.allSatisfy { (0...255).contains($0) } ? octets : nil
     }
 }
 
@@ -1589,9 +1604,15 @@ enum FetchFallbacks {
     ]
 
     static func looksGated(_ page: String) -> Bool {
-        guard page.utf8.count < 60_000 else { return false }
         let lower = page.lowercased()
-        return gateMarkers.contains { lower.contains($0) }
+        guard gateMarkers.contains(where: { lower.contains($0) }) else { return false }
+        if page.utf8.count < 60_000 { return true }
+        // A challenge page can be padded past any size bar with scripts
+        // and styles, but it still has almost nothing to read. A real
+        // article page that merely carries a security script (or quotes
+        // a challenge) has plenty of visible text, so size alone must
+        // neither acquit the first nor convict the second.
+        return HTMLText.plainText(from: page).count < 1_500
     }
 
     /// Sky's Akamai edge refuses apps; Google's English-to-English
