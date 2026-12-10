@@ -37,7 +37,14 @@ fn main() {
     let structured = blindrss_core::extract::html_to_text_with_structure(
         &html,
         false,
-        blindrss_core::extract::StructureOptions::default(),
+        blindrss_core::extract::StructureOptions {
+            // Default is tables only; without these the structured
+            // text carries no heading or list markers, so the harness
+            // could not tell a preserved heading from a plain line.
+            headings: true,
+            lists: true,
+            ..blindrss_core::extract::StructureOptions::default()
+        },
     );
     println!("STRUCTURED-BEGIN");
     for line in structured.lines() {
