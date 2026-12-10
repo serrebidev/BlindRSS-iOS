@@ -184,6 +184,85 @@ final class HostedSyncTests: XCTestCase {
         XCTAssertNil(HostedSync.requestBaseURL(for: clearText))
     }
 
+    /// ClientLogin is pinned per service and only for the two
+    /// credential providers (#13); forms match the desktop providers.
+    func testClientLoginEndpointsAndForms() {
+        XCTAssertEqual(HostedSync.clientLoginURL(for: .theOldReader)?.absoluteString,
+                       "https://theoldreader.com/accounts/ClientLogin")
+        XCTAssertEqual(HostedSync.clientLoginURL(for: .bazqux)?.absoluteString,
+                       "https://www.bazqux.com/accounts/ClientLogin")
+        XCTAssertNil(HostedSync.clientLoginURL(for: .miniflux))
+        XCTAssertNil(HostedSync.clientLoginURL(for: .inoreader))
+        let oldReader = HostedSync.clientLoginForm(kind: .theOldReader,
+                                                   email: "a@example.com", password: "p")
+        XCTAssertEqual(oldReader?["client"], "BlindRSS")
+        XCTAssertEqual(oldReader?["accountType"], "HOSTED_OR_GOOGLE")
+        XCTAssertEqual(oldReader?["service"], "reader")
+        let bazqux = HostedSync.clientLoginForm(kind: .bazqux,
+                                                email: "a@example.com", password: "p")
+        XCTAssertEqual(bazqux?["Email"], "a@example.com")
+        XCTAssertNil(bazqux?["accountType"])
+        XCTAssertNil(HostedSync.clientLoginForm(kind: .inoreader, email: "a", password: "p"))
+        // A password with form metacharacters must survive intact.
+        let body = String(data: HostedSync.formURLEncoded(["Passwd": "a&b=c+d e@f"]), encoding: .utf8)
+        XCTAssertEqual(body, "Passwd=a%26b%3Dc%2Bd%20e%40f")
+    }
+
+    func testClientLoginTokenParsing() {
+        XCTAssertEqual(HostedSync.parseClientLoginToken(Data("SID=x\nLSID=y\nAuth=tok123\n".utf8)), "tok123")
+        XCTAssertEqual(HostedSync.parseClientLoginToken(Data(#"{"Auth":"jsontok"}"#.utf8)), "jsontok")
+        XCTAssertNil(HostedSync.parseClientLoginToken(Data("Error=BadAuthentication\n".utf8)))
+        XCTAssertNil(HostedSync.parseClientLoginToken(Data("Error=BadAuthentication\nAuth=tok\n".utf8)))
+        XCTAssertNil(HostedSync.parseClientLoginToken(Data(#"{"Error":"BadAuthentication"}"#.utf8)))
+        XCTAssertNil(HostedSync.parseClientLoginToken(Data("Auth=\n".utf8)))
+        XCTAssertNil(HostedSync.parseClientLoginToken(Data("".utf8)))
+    }
+
+    /// Fake provider responses (#13): no real account, no network.
+    @MainActor
+    func testCredentialLoginWithFakeResponses() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [FakeProviderProtocol.self]
+        let hosted = HostedSync(session: URLSession(configuration: configuration))
+
+        FakeProviderProtocol.status = 200
+        FakeProviderProtocol.body = Data("SID=x\nAuth=faketoken\n".utf8)
+        let token = try await hosted.loginWithCredentials(
+            kind: .theOldReader, email: " a@example.com ", password: "a&b")
+        XCTAssertEqual(token, "faketoken")
+        XCTAssertEqual(FakeProviderProtocol.lastRequest?.url?.absoluteString,
+                       "https://theoldreader.com/accounts/ClientLogin")
+        XCTAssertEqual(FakeProviderProtocol.lastRequest?.httpMethod, "POST")
+        XCTAssertEqual(FakeProviderProtocol.lastRequest?.value(forHTTPHeaderField: "Content-Type"),
+                       "application/x-www-form-urlencoded")
+        XCTAssertNil(FakeProviderProtocol.lastRequest?.value(forHTTPHeaderField: "Authorization"))
+        let sent = String(data: FakeProviderProtocol.lastBody, encoding: .utf8) ?? ""
+        XCTAssertTrue(sent.contains("Email=a%40example.com"), sent)
+        XCTAssertTrue(sent.contains("Passwd=a%26b"), sent)
+
+        FakeProviderProtocol.status = 401
+        FakeProviderProtocol.body = Data("Error=BadAuthentication\n".utf8)
+        do {
+            _ = try await hosted.loginWithCredentials(kind: .bazqux, email: "a@example.com", password: "wrong")
+            XCTFail("a rejected password must throw")
+        } catch let error as HostedLoginError {
+            XCTAssertTrue((error.errorDescription ?? "").contains("BazQux rejected"))
+            XCTAssertFalse((error.errorDescription ?? "").contains("wrong"))
+        }
+
+        FakeProviderProtocol.status = 200
+        FakeProviderProtocol.body = Data("Error=BadAuthentication\n".utf8)
+        do {
+            _ = try await hosted.loginWithCredentials(kind: .bazqux, email: "a@example.com", password: "wrong")
+            XCTFail("a 200 without a token must throw")
+        } catch is HostedLoginError {}
+
+        do {
+            _ = try await hosted.loginWithCredentials(kind: .inoreader, email: "a@example.com", password: "p")
+            XCTFail("Inoreader is OAuth, not ClientLogin")
+        } catch is HostedLoginError {}
+    }
+
     /// Hosted feeds refresh through the account, never by feed URL.
     func testHostedFeedDetection() throws {
         // SwiftData models need a live container for their type.
@@ -1676,4 +1755,41 @@ final class FullTextImprovementTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(Double(compiled) / Double(total), 0.9,
                                     "only \(compiled)/\(total) bundled patterns compile")
     }
+}
+
+/// Answers every request with a canned status and body, and records
+/// what was sent, so hosted sign-in tests never touch the network.
+final class FakeProviderProtocol: URLProtocol {
+    static var status = 200
+    static var body = Data()
+    static var lastRequest: URLRequest?
+    static var lastBody = Data()
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lastRequest = request
+        if let body = request.httpBody {
+            Self.lastBody = body
+        } else if let stream = request.httpBodyStream {
+            stream.open()
+            var data = Data()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while stream.hasBytesAvailable {
+                let read = stream.read(&buffer, maxLength: buffer.count)
+                if read <= 0 { break }
+                data.append(buffer, count: read)
+            }
+            stream.close()
+            Self.lastBody = data
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: Self.status,
+                                       httpVersion: "HTTP/1.1", headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Self.body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

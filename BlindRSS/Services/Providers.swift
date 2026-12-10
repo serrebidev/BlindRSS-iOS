@@ -23,6 +23,10 @@ enum HostedProviderKind: String, CaseIterable, Identifiable {
         case .bazqux: return "BazQux"
         }
     }
+    /// The Old Reader and BazQux exchange an email and password for a
+    /// Google Reader auth token (ClientLogin); Miniflux keeps its API
+    /// token and Inoreader needs its own OAuth flow (#13).
+    var supportsCredentialLogin: Bool { self == .theOldReader || self == .bazqux }
     var defaultBaseURL: String {
         switch self {
         case .miniflux: return ""
@@ -117,9 +121,39 @@ struct HostedConfig {
     }
 }
 
+/// A credential sign-in failure the settings screen can speak as-is.
+/// No case carries the password, so an error can never leak it into a
+/// status message or a log.
+enum HostedLoginError: LocalizedError {
+    case unsupportedProvider(String)
+    case missingCredentials(String)
+    case rejected(String)
+    case httpStatus(String, Int)
+    case noToken(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .unsupportedProvider(let name):
+            return "\(name) does not support email and password sign-in here."
+        case .missingCredentials(let name):
+            return "Enter the email address and password for \(name), or paste an auth token instead."
+        case .rejected(let name):
+            return "\(name) rejected that email address or password. Nothing was saved."
+        case .httpStatus(let name, let status):
+            return "\(name) sign-in failed with HTTP \(status). Nothing was saved."
+        case .noToken(let name):
+            return "\(name) answered the sign-in without an auth token. Nothing was saved."
+        }
+    }
+}
+
 @MainActor
 final class HostedSync {
-    private let session = URLSession.shared
+    private let session: URLSession
+
+    /// The session is injectable so tests can answer provider requests
+    /// with fake responses instead of real accounts (#13).
+    init(session: URLSession = .shared) { self.session = session }
     /// Automatic refreshes stay silent; LibraryStore speaks the total.
     var quiet = false
 
@@ -293,6 +327,103 @@ final class HostedSync {
         try context.save()
         announce("Hosted sync complete. \(added) new articles.")
         return added
+    }
+
+    // MARK: Credential sign-in (The Old Reader, BazQux)
+
+    /// Pinned ClientLogin endpoints, matching the desktop providers
+    /// (providers/theoldreader.py, providers/bazqux.py). Never derived
+    /// from a typed or stored base URL, so a password can only go to
+    /// the service it belongs to.
+    nonisolated static func clientLoginURL(for kind: HostedProviderKind) -> URL? {
+        switch kind {
+        case .theOldReader: return URL(string: "https://theoldreader.com/accounts/ClientLogin")
+        case .bazqux: return URL(string: "https://www.bazqux.com/accounts/ClientLogin")
+        case .miniflux, .inoreader: return nil
+        }
+    }
+
+    nonisolated static func clientLoginForm(kind: HostedProviderKind, email: String,
+                                            password: String) -> [String: String]? {
+        switch kind {
+        case .theOldReader:
+            return ["client": "BlindRSS", "accountType": "HOSTED_OR_GOOGLE",
+                    "service": "reader", "Email": email, "Passwd": password,
+                    "output": "json"]
+        case .bazqux:
+            return ["Email": email, "Passwd": password,
+                    "service": "reader", "output": "json"]
+        case .miniflux, .inoreader:
+            return nil
+        }
+    }
+
+    /// application/x-www-form-urlencoded with everything outside the
+    /// unreserved set escaped, so a password containing &, = or +
+    /// survives the exchange intact. Keys are sorted for stable tests.
+    nonisolated static func formURLEncoded(_ fields: [String: String]) -> Data {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        let pairs = fields.keys.sorted().map { key in
+            "\(key.addingPercentEncoding(withAllowedCharacters: allowed) ?? key)="
+                + "\((fields[key] ?? "").addingPercentEncoding(withAllowedCharacters: allowed) ?? "")"
+        }
+        return Data(pairs.joined(separator: "&").utf8)
+    }
+
+    /// ClientLogin answers either line-based (SID=..., Auth=...) or,
+    /// with output=json, a JSON object carrying Auth. An Error= line
+    /// or an empty token is a failure, never a saved credential.
+    nonisolated static func parseClientLoginToken(_ data: Data) -> String? {
+        if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            guard object["Error"] == nil,
+                  let token = (object["Auth"] as? String)?
+                      .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !token.isEmpty else { return nil }
+            return token
+        }
+        let text = String(data: data, encoding: .utf8) ?? ""
+        var token: String?
+        for line in text.split(whereSeparator: \.isNewline) {
+            if line.hasPrefix("Error=") { return nil }
+            if line.hasPrefix("Auth=") {
+                token = String(line.dropFirst("Auth=".count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return (token?.isEmpty == false) ? token : nil
+    }
+
+    /// Exchanges an email and password for the provider's auth token.
+    /// The password is used for this one request and never stored;
+    /// callers validate the token by syncing before saving it to the
+    /// Keychain, exactly like a pasted token.
+    func loginWithCredentials(kind: HostedProviderKind, email: String,
+                              password: String) async throws -> String {
+        let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = Self.clientLoginURL(for: kind) else {
+            throw HostedLoginError.unsupportedProvider(kind.title)
+        }
+        guard !trimmedEmail.isEmpty, !password.isEmpty,
+              let form = Self.clientLoginForm(kind: kind, email: trimmedEmail, password: password) else {
+            throw HostedLoginError.missingCredentials(kind.title)
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 30
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Self.formURLEncoded(form)
+        let (data, response) = try await session.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            if http.statusCode == 401 || http.statusCode == 403 {
+                throw HostedLoginError.rejected(kind.title)
+            }
+            throw HostedLoginError.httpStatus(kind.title, http.statusCode)
+        }
+        guard let token = Self.parseClientLoginToken(data) else {
+            throw HostedLoginError.noToken(kind.title)
+        }
+        return token
     }
 
     // MARK: Helpers

@@ -415,6 +415,9 @@ struct ProviderSettingsView: View {
     @State private var baseURL = ""
     @State private var username = ""
     @State private var token = ""
+    /// Email/password sign-in for The Old Reader and BazQux (#13).
+    /// Memory only: exchanged once for an auth token, never saved.
+    @State private var password = ""
     @State private var isSyncing = false
     @State private var statusMessage: String?
     /// Set while onAppear restores a saved account, so restoring its
@@ -434,13 +437,25 @@ struct ProviderSettingsView: View {
                     // old code kept the token and only filled an empty URL,
                     // so one service's token could be saved against the
                     // previous service's host.
-                    baseURL = new.defaultBaseURL; username = ""; token = ""
+                    baseURL = new.defaultBaseURL; username = ""; token = ""; password = ""
                 }
                 TextField("Server URL", text: $baseURL).keyboardType(.URL).autocapitalization(.none)
                     .accessibilityLabel("Server URL").accessibilityHint("Required for Miniflux. Prefilled for other providers.")
-                TextField("Username", text: $username).autocapitalization(.none).accessibilityLabel("Username")
+                TextField(kind.supportsCredentialLogin ? "Email" : "Username", text: $username)
+                    .autocapitalization(.none)
+                    .keyboardType(kind.supportsCredentialLogin ? .emailAddress : .default)
+                    .textContentType(kind.supportsCredentialLogin ? .username : nil)
+                    .accessibilityLabel(kind.supportsCredentialLogin ? "Email" : "Username")
+                if kind.supportsCredentialLogin {
+                    SecureField("Password", text: $password)
+                        .textContentType(.password)
+                        .accessibilityLabel("Password")
+                        .accessibilityHint("Used once to sign in to \(kind.title) and never saved. Leave blank to use the auth token below instead.")
+                }
                 SecureField("API token", text: $token).accessibilityLabel("API token")
-                    .accessibilityHint("Miniflux API token, or Google Reader auth token for other providers.")
+                    .accessibilityHint(kind.supportsCredentialLogin
+                        ? "Optional when signing in with an email and password above."
+                        : "Miniflux API token, or Google Reader auth token for other providers.")
             } header: { Text("Account").accessibilityAddTraits(.isHeader) }
 
             Section {
@@ -458,22 +473,40 @@ struct ProviderSettingsView: View {
                         isSyncing = true
                         statusMessage = "Connecting."
                         do {
+                            var candidate = candidate
+                            let hosted = HostedSync()
+                            if candidate.kind.supportsCredentialLogin, !password.isEmpty {
+                                // One exchange, password never stored
+                                // (#13); the token it returns goes
+                                // through the same validate-then-save
+                                // path as a pasted token.
+                                statusMessage = "Signing in to \(candidate.kind.title)."
+                                candidate.token = try await hosted.loginWithCredentials(
+                                    kind: candidate.kind, email: candidate.username,
+                                    password: password)
+                            }
                             // Validate before saving (#13): a failed login
                             // must not overwrite a previously working
                             // account, so the candidate syncs first and is
                             // only committed once the provider accepts it.
-                            let added = try await HostedSync().sync(config: candidate, in: context)
-                            statusMessage = candidate.save()
-                                ? "Sync complete. \(added) new articles."
-                                : "Sync complete, but the token could not be stored in the Keychain, so the account was not saved."
+                            let added = try await hosted.sync(config: candidate, in: context)
+                            if candidate.save() {
+                                token = candidate.token; password = ""
+                                statusMessage = "Sync complete. \(added) new articles."
+                            } else {
+                                statusMessage = "Sync complete, but the token could not be stored in the Keychain, so the account was not saved."
+                            }
                         } catch {
-                            statusMessage = "Sync failed: \(error.localizedDescription) The previously saved account, if any, was kept."
-                            Announcer.announce("Sync failed. \(error.localizedDescription)")
+                            statusMessage = "Sign-in or sync failed: \(error.localizedDescription) The previously saved account, if any, was kept."
+                            Announcer.announce(statusMessage ?? "Sign-in or sync failed.")
                         }
                         isSyncing = false
                     }
                 }
-                .disabled(token.isEmpty || isSyncing)
+                .disabled(isSyncing || (token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && !(kind.supportsCredentialLogin
+                         && !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                         && !password.isEmpty)))
                 .accessibilityHint("Saves the account and pulls feeds and articles into this device.")
                 if isSyncing {
                     ProgressView("Syncing feeds and articles")
@@ -485,7 +518,7 @@ struct ProviderSettingsView: View {
                 }
                 Button("Remove Account", role: .destructive) {
                     HostedConfig.clear()
-                    baseURL = kind.defaultBaseURL; username = ""; token = ""
+                    baseURL = kind.defaultBaseURL; username = ""; token = ""; password = ""
                     Announcer.announce("Hosted account removed from this device.")
                 }
             }
