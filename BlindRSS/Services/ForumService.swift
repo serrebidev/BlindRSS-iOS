@@ -109,7 +109,7 @@ enum ForumService {
            parts.count >= 4, parts[0] == "r", parts[2] == "comments",
            (2...21).contains(parts[1].count),
            parts[1].allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }),
-           !parts[3].isEmpty, parts[3].allSatisfy(\.isLetterOrNumber) {
+           !parts[3].isEmpty, parts[3].allSatisfy({ $0.isLetter || $0.isNumber }) {
             return .reddit(subreddit: parts[1], postID: parts[3])
         }
 
@@ -258,7 +258,7 @@ enum ForumService {
 
     /// The parent comment of a comment, by its retained parent ID.
     static func parent(of comment: ThreadLine, in thread: Thread) -> ThreadLine? {
-        comment(withID: comment.parentID, in: thread)
+        Self.comment(withID: comment.parentID, in: thread)
     }
 
     /// Every ancestor of a comment, nearest parent first. Cycle-safe:
