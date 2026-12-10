@@ -27,7 +27,16 @@ final class LibraryStore {
     /// Desktop default refresh_interval is 300 seconds.
     nonisolated static let defaultRefreshInterval: Double = 300
 
-    init(session: URLSession = .shared) { self.session = session }
+    /// The hosted account lookup is injectable beside the session so
+    /// subscription tests run against fake providers, never a real
+    /// account or the device Keychain (#8).
+    private let hostedConfig: () -> HostedConfig?
+
+    init(session: URLSession = .shared,
+         hostedConfig: @escaping () -> HostedConfig? = { HostedConfig.load() }) {
+        self.session = session
+        self.hostedConfig = hostedConfig
+    }
 
     // MARK: Feeds
 
@@ -59,6 +68,17 @@ final class LibraryStore {
         if let existing = try context.fetch(lookup).first {
             return try await reuseSubscription(existing, category: selected, in: context)
         }
+        // An active hosted account owns new subscriptions (#8): the
+        // server subscribes first and the mirror comes from its answer,
+        // so a feed never exists only on this device and the next sync
+        // cannot duplicate it under a local id. A remote failure throws
+        // with nothing added.
+        if let config = hostedConfig() {
+            let feed = try await HostedSync(session: session)
+                .subscribe(urlString: key, category: selected, config: config, in: context)
+            Announcer.announce("Subscribed to \(feed.title) on \(config.kind.title). \(feed.articles.count) articles.")
+            return feed
+        }
         let parsed = try await fetchFeed(at: url)
         if let existing = try context.fetch(lookup).first {
             return try await reuseSubscription(existing, category: selected, in: context)
@@ -76,12 +96,7 @@ final class LibraryStore {
 
     private func reuseSubscription(_ feed: Feed, category: String, in context: ModelContext) async throws -> Feed {
         if !category.isEmpty, category != Category.uncategorized, feed.category != category {
-            if feed.id.hasPrefix("miniflux:"), let config = HostedConfig.load(), config.kind == .miniflux {
-                feed.category = try await HostedSync().moveMinifluxFeed(feed, to: category, config: config)
-            } else {
-                feed.category = category
-            }
-            try context.save()
+            try await updateFeed(feed, title: feed.title, category: category, in: context)
             Announcer.announce("Moved \(feed.title) to \(feed.category).")
         } else {
             Announcer.announce("Already subscribed to \(feed.title).")
@@ -89,30 +104,94 @@ final class LibraryStore {
         return feed
     }
 
-    /// Moves a feed to a folder by full path, so either of two
+    /// Moves a local feed to a folder by full path, so either of two
     /// same-named branches ("Tech / News", "Video / News") can be the
     /// target. The path is normalized first; an empty or unusable one
-    /// lands in Uncategorized rather than a nameless folder.
+    /// lands in Uncategorized rather than a nameless folder. Hosted
+    /// feeds do not move here: their category lives on the server, so
+    /// they move through updateFeed, which writes there first (#8).
     @discardableResult
     func moveFeed(_ feed: Feed, to category: String, in context: ModelContext) -> String {
+        guard !feed.isHosted else { return feed.category }
         feed.category = CategoryPath.normalized(category)
         try? context.save()
         return feed.category
     }
 
-    func removeFeed(_ feed: Feed, in context: ModelContext) {
+    /// The signed-in account a hosted feed must belong to before any
+    /// write. A feed mirrored from another account (or with no account
+    /// signed in) is refused, never edited or deleted locally as if
+    /// the server had agreed.
+    private func account(for feed: Feed) throws -> HostedConfig {
+        guard let config = hostedConfig(),
+              feed.id.hasPrefix(HostedSync.accountPrefix(for: config)) else {
+            throw HostedSubscriptionError.wrongAccount(feed.title)
+        }
+        return config
+    }
+
+    /// Feed Properties save. Hosted feeds go to the server first and
+    /// store its answer; a failure throws with title and category
+    /// exactly as they were. Saving also ends a pre-#8 local custom
+    /// title: the server holds the title from here on.
+    func updateFeed(_ feed: Feed, title: String, category: String, in context: ModelContext) async throws {
+        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        // The stored category is a canonical full path (#10): loosely
+        // typed input lands in the same branch the folder picker
+        // shows, locally and in what a hosted save sends the server.
+        let category = CategoryPath.normalized(category)
+        guard !title.isEmpty else { throw LibraryError.emptyTitle }
+        if feed.isHosted {
+            let config = try account(for: feed)
+            // A custom local title differs from the server's even when
+            // the field is unchanged, so it is pushed once here.
+            let pushed = try await HostedSync(session: session).updateSubscription(
+                    feed, title: title, category: category,
+                    forceTitle: feed.titleIsCustom, config: config)
+            feed.title = pushed.title
+            feed.category = pushed.category
+            feed.titleIsCustom = false
+        } else {
+            if feed.title != title { feed.title = title; feed.titleIsCustom = true }
+            feed.category = category
+        }
+        try context.save()
+    }
+
+    /// Remote-first unsubscribe (#8): the local mirror, whose articles
+    /// cascade with it, is deleted only after the server confirms.
+    /// A failure is announced and the feed stays, articles and all.
+    @discardableResult
+    func removeFeed(_ feed: Feed, in context: ModelContext) async -> Bool {
         let title = feed.title
+        if feed.isHosted {
+            do {
+                let config = try account(for: feed)
+                try await HostedSync(session: session).unsubscribe(feed, config: config)
+            } catch {
+                Announcer.announce("Could not remove \(title). \(error.localizedDescription)")
+                return false
+            }
+        }
         // Tombstones go with the feed (#9): unsubscribing ends the
         // deletion record, a later re-subscribe starts clean, and rows
         // are never orphaned under a feed id that may not be stable
-        // across a re-add.
+        // across a re-add. Deleted here, with the feed, only after a
+        // hosted unsubscribe has been confirmed above.
         let feedID = feed.id
         let tombstones = (try? context.fetch(FetchDescriptor<DeletedArticle>(
             predicate: #Predicate { $0.feedID == feedID }))) ?? []
         for tombstone in tombstones { context.delete(tombstone) }
         context.delete(feed)
-        try? context.save()
+        do {
+            try context.save()
+        } catch {
+            context.rollback()
+            Announcer.announce("Could not remove \(title) from this device. \(error.localizedDescription)")
+            return false
+        }
         Announcer.announce("Removed feed \(title).")
+        return true
     }
 
     func refresh(feed: Feed, in context: ModelContext) async {
@@ -138,9 +217,9 @@ final class LibraryStore {
     /// were stored again under local ids, duplicating every article.
     @discardableResult
     private func syncHosted(in context: ModelContext, quiet: Bool = false) async -> Int {
-        guard let config = HostedConfig.load() else { return 0 }
+        guard let config = hostedConfig() else { return 0 }
         do {
-            let sync = HostedSync()
+            let sync = HostedSync(session: session)
             sync.quiet = quiet
             return try await sync.sync(config: config, in: context)
         } catch {
@@ -650,11 +729,13 @@ final class LibraryStore {
 
 enum LibraryError: LocalizedError {
     case invalidURL
+    case emptyTitle
     case httpStatus(Int)
 
     var errorDescription: String? {
         switch self {
         case .invalidURL: return "That is not a valid feed URL."
+        case .emptyTitle: return "A feed needs a title. Nothing was changed."
         case .httpStatus(let code): return "The feed server returned HTTP \(code)."
         }
     }

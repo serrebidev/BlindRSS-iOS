@@ -325,7 +325,9 @@ struct FeedListView: View {
     /// deleted feed.
     private func deleteFeed(_ feed: Feed) {
         if selection == .feed(feed) { selection = nil }
-        store.removeFeed(feed, in: context)
+        // Hosted feeds unsubscribe on the server first (#8); a failure
+        // is announced by the store and the feed stays in the list.
+        Task { await store.removeFeed(feed, in: context) }
     }
 
     private func feedValue(_ feed: Feed, unread: Int) -> String {
