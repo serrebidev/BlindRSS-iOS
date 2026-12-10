@@ -396,6 +396,26 @@ enum LibraryBackupService {
         SettingSpec(key: "articleActionOrder", kind: .string),
         SettingSpec(key: "equalizer", kind: .data),
         SettingSpec(key: "equalizer.userPresets", kind: .data),
+        // Later slices (#4, #13, #14, #19, #20): non-secret choices
+        // only. Deliberately still excluded: youtubeSync.knownChannels
+        // ([String] memory, no scalar kind), the per-feed backfill
+        // continuation/status keys, hosted.paging.v1 continuation
+        // state, the podcast archive status side-store, and the
+        // translation cache — all runtime state, not settings.
+        SettingSpec(key: "articleSort.field", kind: .string),
+        SettingSpec(key: "articleSort.direction", kind: .string),
+        SettingSpec(key: "translation.targetLanguage", kind: .string),
+        SettingSpec(key: "translation.autoTranslate", kind: .bool),
+        SettingSpec(key: "discoverSource", kind: .string),
+        SettingSpec(key: "discoverCountry", kind: .string),
+        SettingSpec(key: "discoverLanguage", kind: .string),
+        SettingSpec(key: "individualArticleNotifications", kind: .bool),
+        SettingSpec(key: "articleNotificationCap", kind: .int),
+        SettingSpec(key: "articleNotificationSummary", kind: .bool),
+        SettingSpec(key: "youtubeSync.enabled", kind: .bool),
+        SettingSpec(key: "youtubeSync.category", kind: .string),
+        SettingSpec(key: "youtubeSync.lastSyncAt", kind: .double),
+        SettingSpec(key: "youtubeSync.lastStatus", kind: .string),
     ]
 
     nonisolated static let settingKinds: [String: SettingKind] = Dictionary(

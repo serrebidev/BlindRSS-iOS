@@ -16,7 +16,7 @@ import SwiftUI
 /// reader's continuous scroll, and AccessibilityFocusState scrolls
 /// the focused element into view.
 struct DiscussionCommentsView: View {
-    let thread: Thread
+    let thread: ForumService.Thread
     @AccessibilityFocusState private var focusedCommentKey: String?
 
     var body: some View {

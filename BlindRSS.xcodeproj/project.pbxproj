@@ -61,6 +61,38 @@
 		B4C1E168F762A2EBA8D4E634 /* YouTubeAuth.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABF93ABED069888B4116F36A /* YouTubeAuth.swift */; };
 		A11E0000000000000000AA02 /* AppleIntelligence.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11E0000000000000000AF02 /* AppleIntelligence.swift */; };
 		BE287DE70EC06ADEF912BB80 /* YouTubeAccountViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC20FFD5E49F4FFAE37E173C /* YouTubeAccountViews.swift */; };
+		0000000000000000C0FFEE02 /* LibraryBackup.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE01 /* LibraryBackup.swift */; };
+		0000000000000000C0FFEE04 /* LibraryBackup.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE03 /* LibraryBackup.swift */; };
+		0000000000000000C0FFEE06 /* CastRelay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE05 /* CastRelay.swift */; };
+		0000000000000000C0FFEE08 /* CastRelay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE07 /* CastRelay.swift */; };
+		0000000000000000C0FFEE0A /* ArticleSorting.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE09 /* ArticleSorting.swift */; };
+		0000000000000000C0FFEE0C /* ArticleSorting.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE0B /* ArticleSorting.swift */; };
+		0000000000000000C0FFEE0E /* ArticleTranslation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE0D /* ArticleTranslation.swift */; };
+		0000000000000000C0FFEE10 /* ArticleTranslation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE0F /* ArticleTranslation.swift */; };
+		0000000000000000C0FFEE12 /* PodcastArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE11 /* PodcastArchive.swift */; };
+		0000000000000000C0FFEE14 /* PodcastArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE13 /* PodcastArchive.swift */; };
+		0000000000000000C0FFEE16 /* EmbeddedChapters.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE15 /* EmbeddedChapters.swift */; };
+		0000000000000000C0FFEE18 /* EmbeddedChapters.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE17 /* EmbeddedChapters.swift */; };
+		0000000000000000C0FFEE1A /* DiscoverySources.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE19 /* DiscoverySources.swift */; };
+		0000000000000000C0FFEE1C /* DiscoverySources.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE1B /* DiscoverySources.swift */; };
+		0000000000000000C0FFEE1E /* ArticleNotifications.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE1D /* ArticleNotifications.swift */; };
+		0000000000000000C0FFEE20 /* ArticleNotifications.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE1F /* ArticleNotifications.swift */; };
+		0000000000000000C0FFEE22 /* YouTubeLibrarySync.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE21 /* YouTubeLibrarySync.swift */; };
+		0000000000000000C0FFEE24 /* YouTubeLibrarySync.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE23 /* YouTubeLibrarySync.swift */; };
+		0000000000000000C0FFEE26 /* YouTubeBackfill.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE25 /* YouTubeBackfill.swift */; };
+		0000000000000000C0FFEE28 /* YouTubeBackfill.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE27 /* YouTubeBackfill.swift */; };
+		0000000000000000C0FFEE2A /* BackupViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE29 /* BackupViews.swift */; };
+		0000000000000000C0FFEE2C /* DiscussionViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE2B /* DiscussionViews.swift */; };
+		0000000000000000C0FFEE2E /* HostedPagingViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE2D /* HostedPagingViews.swift */; };
+		0000000000000000C0FFEE30 /* BackupTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE2F /* BackupTests.swift */; };
+		0000000000000000C0FFEE32 /* CastTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE31 /* CastTests.swift */; };
+		0000000000000000C0FFEE34 /* YouTubeReaderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE33 /* YouTubeReaderTests.swift */; };
+		0000000000000000C0FFEE36 /* ReaderPrefsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE35 /* ReaderPrefsTests.swift */; };
+		0000000000000000C0FFEE38 /* DiscussionsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE37 /* DiscussionsTests.swift */; };
+		0000000000000000C0FFEE3A /* PodcastSliceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE39 /* PodcastSliceTests.swift */; };
+		0000000000000000C0FFEE3C /* DiscoverNotifyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE3B /* DiscoverNotifyTests.swift */; };
+		0000000000000000C0FFEE3E /* YouTubeLibraryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE3D /* YouTubeLibraryTests.swift */; };
+		0000000000000000C0FFEE40 /* HostedOAuthPagingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE3F /* HostedOAuthPagingTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -129,6 +161,38 @@
 		ABF93ABED069888B4116F36A /* YouTubeAuth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../BlindRSS/Services/YouTubeAuth.swift"; sourceTree = "<group>"; };
 		A11E0000000000000000AF02 /* AppleIntelligence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../BlindRSS/Services/AppleIntelligence.swift"; sourceTree = "<group>"; };
 		CC20FFD5E49F4FFAE37E173C /* YouTubeAccountViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouTubeAccountViews.swift; sourceTree = "<group>"; };
+		0000000000000000C0FFEE01 /* LibraryBackup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryBackup.swift; sourceTree = "<group>"; };
+		0000000000000000C0FFEE03 /* LibraryBackup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../BlindRSS/Services/LibraryBackup.swift"; sourceTree = "<group>"; };
+		0000000000000000C0FFEE05 /* CastRelay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CastRelay.swift; sourceTree = "<group>"; };
+		0000000000000000C0FFEE07 /* CastRelay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../BlindRSS/Services/CastRelay.swift"; sourceTree = "<group>"; };
+		0000000000000000C0FFEE09 /* ArticleSorting.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArticleSorting.swift; sourceTree = "<group>"; };
+		0000000000000000C0FFEE0B /* ArticleSorting.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../BlindRSS/Services/ArticleSorting.swift"; sourceTree = "<group>"; };
+		0000000000000000C0FFEE0D /* ArticleTranslation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArticleTranslation.swift; sourceTree = "<group>"; };
+		0000000000000000C0FFEE0F /* ArticleTranslation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../BlindRSS/Services/ArticleTranslation.swift"; sourceTree = "<group>"; };
+		0000000000000000C0FFEE11 /* PodcastArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PodcastArchive.swift; sourceTree = "<group>"; };
+		0000000000000000C0FFEE13 /* PodcastArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../BlindRSS/Services/PodcastArchive.swift"; sourceTree = "<group>"; };
+		0000000000000000C0FFEE15 /* EmbeddedChapters.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbeddedChapters.swift; sourceTree = "<group>"; };
+		0000000000000000C0FFEE17 /* EmbeddedChapters.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../BlindRSS/Services/EmbeddedChapters.swift"; sourceTree = "<group>"; };
+		0000000000000000C0FFEE19 /* DiscoverySources.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscoverySources.swift; sourceTree = "<group>"; };
+		0000000000000000C0FFEE1B /* DiscoverySources.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../BlindRSS/Services/DiscoverySources.swift"; sourceTree = "<group>"; };
+		0000000000000000C0FFEE1D /* ArticleNotifications.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArticleNotifications.swift; sourceTree = "<group>"; };
+		0000000000000000C0FFEE1F /* ArticleNotifications.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../BlindRSS/Services/ArticleNotifications.swift"; sourceTree = "<group>"; };
+		0000000000000000C0FFEE21 /* YouTubeLibrarySync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouTubeLibrarySync.swift; sourceTree = "<group>"; };
+		0000000000000000C0FFEE23 /* YouTubeLibrarySync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../BlindRSS/Services/YouTubeLibrarySync.swift"; sourceTree = "<group>"; };
+		0000000000000000C0FFEE25 /* YouTubeBackfill.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouTubeBackfill.swift; sourceTree = "<group>"; };
+		0000000000000000C0FFEE27 /* YouTubeBackfill.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../BlindRSS/Services/YouTubeBackfill.swift"; sourceTree = "<group>"; };
+		0000000000000000C0FFEE29 /* BackupViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupViews.swift; sourceTree = "<group>"; };
+		0000000000000000C0FFEE2B /* DiscussionViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscussionViews.swift; sourceTree = "<group>"; };
+		0000000000000000C0FFEE2D /* HostedPagingViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostedPagingViews.swift; sourceTree = "<group>"; };
+		0000000000000000C0FFEE2F /* BackupTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupTests.swift; sourceTree = "<group>"; };
+		0000000000000000C0FFEE31 /* CastTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CastTests.swift; sourceTree = "<group>"; };
+		0000000000000000C0FFEE33 /* YouTubeReaderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouTubeReaderTests.swift; sourceTree = "<group>"; };
+		0000000000000000C0FFEE35 /* ReaderPrefsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderPrefsTests.swift; sourceTree = "<group>"; };
+		0000000000000000C0FFEE37 /* DiscussionsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscussionsTests.swift; sourceTree = "<group>"; };
+		0000000000000000C0FFEE39 /* PodcastSliceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PodcastSliceTests.swift; sourceTree = "<group>"; };
+		0000000000000000C0FFEE3B /* DiscoverNotifyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscoverNotifyTests.swift; sourceTree = "<group>"; };
+		0000000000000000C0FFEE3D /* YouTubeLibraryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouTubeLibraryTests.swift; sourceTree = "<group>"; };
+		0000000000000000C0FFEE3F /* HostedOAuthPagingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostedOAuthPagingTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -205,6 +269,16 @@
 				F8E243B51331A13BBEE1835D /* YouTubeAuth.swift */,
 				A11E0000000000000000AF01 /* AppleIntelligence.swift */,
 				A11E0000000000000000AF03 /* AppIntents.swift */,
+				0000000000000000C0FFEE01 /* LibraryBackup.swift */,
+				0000000000000000C0FFEE05 /* CastRelay.swift */,
+				0000000000000000C0FFEE09 /* ArticleSorting.swift */,
+				0000000000000000C0FFEE0D /* ArticleTranslation.swift */,
+				0000000000000000C0FFEE11 /* PodcastArchive.swift */,
+				0000000000000000C0FFEE15 /* EmbeddedChapters.swift */,
+				0000000000000000C0FFEE19 /* DiscoverySources.swift */,
+				0000000000000000C0FFEE1D /* ArticleNotifications.swift */,
+				0000000000000000C0FFEE21 /* YouTubeLibrarySync.swift */,
+				0000000000000000C0FFEE25 /* YouTubeBackfill.swift */,
 			);
 			path = Services;
 			sourceTree = "<group>";
@@ -221,6 +295,9 @@
 				8CA295F141778656B8F77BC1 /* ManageViews.swift */,
 				A4215F67A61D79236B0978E9 /* ResearchViews.swift */,
 				CC20FFD5E49F4FFAE37E173C /* YouTubeAccountViews.swift */,
+				0000000000000000C0FFEE29 /* BackupViews.swift */,
+				0000000000000000C0FFEE2B /* DiscussionViews.swift */,
+				0000000000000000C0FFEE2D /* HostedPagingViews.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -247,6 +324,25 @@
 				727FFE605F9C180662BE701D /* AwesomeRSS.swift */,
 				ABF93ABED069888B4116F36A /* YouTubeAuth.swift */,
 				A11E0000000000000000AF02 /* AppleIntelligence.swift */,
+				0000000000000000C0FFEE03 /* LibraryBackup.swift */,
+				0000000000000000C0FFEE07 /* CastRelay.swift */,
+				0000000000000000C0FFEE0B /* ArticleSorting.swift */,
+				0000000000000000C0FFEE0F /* ArticleTranslation.swift */,
+				0000000000000000C0FFEE13 /* PodcastArchive.swift */,
+				0000000000000000C0FFEE17 /* EmbeddedChapters.swift */,
+				0000000000000000C0FFEE1B /* DiscoverySources.swift */,
+				0000000000000000C0FFEE1F /* ArticleNotifications.swift */,
+				0000000000000000C0FFEE23 /* YouTubeLibrarySync.swift */,
+				0000000000000000C0FFEE27 /* YouTubeBackfill.swift */,
+				0000000000000000C0FFEE2F /* BackupTests.swift */,
+				0000000000000000C0FFEE31 /* CastTests.swift */,
+				0000000000000000C0FFEE33 /* YouTubeReaderTests.swift */,
+				0000000000000000C0FFEE35 /* ReaderPrefsTests.swift */,
+				0000000000000000C0FFEE37 /* DiscussionsTests.swift */,
+				0000000000000000C0FFEE39 /* PodcastSliceTests.swift */,
+				0000000000000000C0FFEE3B /* DiscoverNotifyTests.swift */,
+				0000000000000000C0FFEE3D /* YouTubeLibraryTests.swift */,
+				0000000000000000C0FFEE3F /* HostedOAuthPagingTests.swift */,
 			);
 			path = BlindRSSTests;
 			sourceTree = "<group>";
@@ -415,6 +511,19 @@
 				A11E0000000000000000AA01 /* AppleIntelligence.swift in Sources */,
 				A11E0000000000000000AA03 /* AppIntents.swift in Sources */,
 				BE287DE70EC06ADEF912BB80 /* YouTubeAccountViews.swift in Sources */,
+				0000000000000000C0FFEE02 /* LibraryBackup.swift in Sources */,
+				0000000000000000C0FFEE06 /* CastRelay.swift in Sources */,
+				0000000000000000C0FFEE0A /* ArticleSorting.swift in Sources */,
+				0000000000000000C0FFEE0E /* ArticleTranslation.swift in Sources */,
+				0000000000000000C0FFEE12 /* PodcastArchive.swift in Sources */,
+				0000000000000000C0FFEE16 /* EmbeddedChapters.swift in Sources */,
+				0000000000000000C0FFEE1A /* DiscoverySources.swift in Sources */,
+				0000000000000000C0FFEE1E /* ArticleNotifications.swift in Sources */,
+				0000000000000000C0FFEE22 /* YouTubeLibrarySync.swift in Sources */,
+				0000000000000000C0FFEE26 /* YouTubeBackfill.swift in Sources */,
+				0000000000000000C0FFEE2A /* BackupViews.swift in Sources */,
+				0000000000000000C0FFEE2C /* DiscussionViews.swift in Sources */,
+				0000000000000000C0FFEE2E /* HostedPagingViews.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -441,6 +550,25 @@
 				BEFE4A1C4086CA6CADF30F29 /* AwesomeRSS.swift in Sources */,
 				B4C1E168F762A2EBA8D4E634 /* YouTubeAuth.swift in Sources */,
 				A11E0000000000000000AA02 /* AppleIntelligence.swift in Sources */,
+				0000000000000000C0FFEE04 /* LibraryBackup.swift in Sources */,
+				0000000000000000C0FFEE08 /* CastRelay.swift in Sources */,
+				0000000000000000C0FFEE0C /* ArticleSorting.swift in Sources */,
+				0000000000000000C0FFEE10 /* ArticleTranslation.swift in Sources */,
+				0000000000000000C0FFEE14 /* PodcastArchive.swift in Sources */,
+				0000000000000000C0FFEE18 /* EmbeddedChapters.swift in Sources */,
+				0000000000000000C0FFEE1C /* DiscoverySources.swift in Sources */,
+				0000000000000000C0FFEE20 /* ArticleNotifications.swift in Sources */,
+				0000000000000000C0FFEE24 /* YouTubeLibrarySync.swift in Sources */,
+				0000000000000000C0FFEE28 /* YouTubeBackfill.swift in Sources */,
+				0000000000000000C0FFEE30 /* BackupTests.swift in Sources */,
+				0000000000000000C0FFEE32 /* CastTests.swift in Sources */,
+				0000000000000000C0FFEE34 /* YouTubeReaderTests.swift in Sources */,
+				0000000000000000C0FFEE36 /* ReaderPrefsTests.swift in Sources */,
+				0000000000000000C0FFEE38 /* DiscussionsTests.swift in Sources */,
+				0000000000000000C0FFEE3A /* PodcastSliceTests.swift in Sources */,
+				0000000000000000C0FFEE3C /* DiscoverNotifyTests.swift in Sources */,
+				0000000000000000C0FFEE3E /* YouTubeLibraryTests.swift in Sources */,
+				0000000000000000C0FFEE40 /* HostedOAuthPagingTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
