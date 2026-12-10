@@ -37,6 +37,23 @@
 	<array>
 		<string>org.serrebidev.BlindRSS.article</string>
 	</array>
+	<!-- Inoreader OAuth redirect (#6): ASWebAuthenticationSession
+	     returns to blindrss://inoreader/oauth after the user signs
+	     in on the web. The scheme is claimed here so the callback
+	     lands in this app; no other app should register it. -->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>org.serrebidev.BlindRSS.inoreader-oauth</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>blindrss</string>
+			</array>
+		</dict>
+	</array>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>BlindRSS transcribes news videos on this device, so articles that are only a video can be read as text.</string>
 	<key>NSBonjourServices</key>

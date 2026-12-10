@@ -165,11 +165,18 @@ struct ArticleListView: View {
             } else {
                 // Rows are tagged, not buttons, so the list selection
                 // pushes the reader on iPhone.
-                List(articles, selection: $selectedArticle) { article in
-                    ArticleRow(article: article, actionOrder: actionOrder) {
-                        selectedArticle = article
+                List(selection: $selectedArticle) {
+                    ForEach(articles) { article in
+                        ArticleRow(article: article, actionOrder: actionOrder) {
+                            selectedArticle = article
+                        }
+                        .tag(article)
                     }
-                    .tag(article)
+                    // Hosted paging (#7): older pages append at the
+                    // list end without touching the rows above.
+                    if savedSearch == nil, categoryName == nil, selection != .errors {
+                        HostedLoadOlderRow(feed: feed, viewName: selection.rawValue)
+                    }
                 }
                 .onChange(of: selectedArticle) { _, article in
                     guard let article else { return }

@@ -2,9 +2,11 @@
 // This file is part of BlindRSS
 // SPDX-License-Identifier: MIT
 
+import AuthenticationServices
 import AVKit
 import SwiftData
 import SwiftUI
+import UIKit
 
 /// Deleted Articles view (desktop Deleted Articles): restore or purge.
 /// Every row mirrors touch swipes with VoiceOver actions.
@@ -520,7 +522,15 @@ struct ProviderSettingsView: View {
     /// Email/password sign-in for The Old Reader and BazQux (#13).
     /// Memory only: exchanged once for an auth token, never saved.
     @State private var password = ""
+    /// Inoreader's own app credentials (#6), from the user's Inoreader
+    /// app registration. The app key is a secret: Keychain only.
+    @State private var inoreaderAppID = ""
+    @State private var inoreaderAppKey = ""
     @State private var isSyncing = false
+    @State private var isOAuthSigningIn = false
+    @State private var oauthState: String?
+    @State private var authSession: ASWebAuthenticationSession?
+    @State private var oauthPresenter: InoreaderOAuthPresenter?
     @State private var statusMessage: String?
     /// Set while onAppear restores a saved account, so restoring its
     /// provider does not wipe the fields being restored with it.
@@ -540,6 +550,7 @@ struct ProviderSettingsView: View {
                     // so one service's token could be saved against the
                     // previous service's host.
                     baseURL = new.defaultBaseURL; username = ""; token = ""; password = ""
+                    inoreaderAppID = ""; inoreaderAppKey = ""
                 }
                 TextField("Server URL", text: $baseURL).keyboardType(.URL).autocapitalization(.none)
                     .accessibilityLabel("Server URL").accessibilityHint("Required for Miniflux. Prefilled for other providers.")
@@ -557,7 +568,28 @@ struct ProviderSettingsView: View {
                 SecureField("API token", text: $token).accessibilityLabel("API token")
                     .accessibilityHint(kind.supportsCredentialLogin
                         ? "Optional when signing in with an email and password above."
-                        : "Miniflux API token, or Google Reader auth token for other providers.")
+                        : kind.supportsOAuth
+                            ? "Only needed to paste a Google Login token instead of signing in below."
+                            : "Miniflux API token, or Google Reader auth token for other providers.")
+                if kind.supportsOAuth {
+                    TextField("Inoreader App ID", text: $inoreaderAppID)
+                        .autocapitalization(.none)
+                        .accessibilityLabel("Inoreader App ID")
+                        .accessibilityHint("From your own Inoreader app registration.")
+                    SecureField("Inoreader App Key", text: $inoreaderAppKey)
+                        .accessibilityLabel("Inoreader App Key")
+                        .accessibilityHint("From your own Inoreader app registration. Stored in the Keychain, never shown again.")
+                    Text("Register this exact redirect in your Inoreader app: \(InoreaderOAuth.redirectURI)")
+                        .font(.caption)
+                        .accessibilityLabel("Register this exact redirect in your Inoreader app: \(InoreaderOAuth.redirectURI)")
+                    Button(isOAuthSigningIn ? "Signing in to Inoreader, please wait" : "Sign in with Inoreader") {
+                        signInWithInoreader()
+                    }
+                    .disabled(isOAuthSigningIn || isSyncing
+                              || inoreaderAppID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                              || inoreaderAppKey.isEmpty)
+                    .accessibilityHint("Opens Inoreader sign-in in a secure browser window, then returns here.")
+                }
             } header: { Text("Account").accessibilityAddTraits(.isHeader) }
 
             Section {
@@ -565,7 +597,11 @@ struct ProviderSettingsView: View {
                     let candidate = HostedConfig(
                         kind: kind, baseURL: HostedSync.normalizedBaseURL(baseURL),
                         username: username,
-                        token: token.trimmingCharacters(in: .whitespacesAndNewlines))
+                        token: token.trimmingCharacters(in: .whitespacesAndNewlines),
+                        inoreaderAppID: kind.supportsOAuth
+                            ? inoreaderAppID.trimmingCharacters(in: .whitespacesAndNewlines) : "",
+                        inoreaderAppKey: kind.supportsOAuth
+                            ? inoreaderAppKey.trimmingCharacters(in: .whitespacesAndNewlines) : "")
                     guard HostedSync.requestBaseURL(for: candidate) != nil else {
                         statusMessage = "Server URL must be an https address without a user name or password in it. Nothing was saved."
                         Announcer.announce(statusMessage ?? "")
@@ -576,6 +612,21 @@ struct ProviderSettingsView: View {
                         statusMessage = "Connecting."
                         do {
                             var candidate = candidate
+                            if candidate.kind.supportsOAuth,
+                               let saved = HostedConfig.load(), saved.kind == .inoreader,
+                               saved.inoreaderAppID == candidate.inoreaderAppID,
+                               candidate.token.isEmpty || candidate.token == saved.token {
+                                // Save and Sync on the stored OAuth
+                                // account: carry its refresh token
+                                // (and expiry) over, whether the
+                                // access token field was left blank
+                                // or untouched, so saving never
+                                // erases the refresh token or fails
+                                // validation on an expired access
+                                // token it could have refreshed.
+                                candidate.inoreaderRefreshToken = saved.inoreaderRefreshToken
+                                candidate.inoreaderTokenExpiresAt = saved.inoreaderTokenExpiresAt
+                            }
                             let hosted = HostedSync()
                             if candidate.kind.supportsCredentialLogin, !password.isEmpty {
                                 // One exchange, password never stored
@@ -605,10 +656,13 @@ struct ProviderSettingsView: View {
                         isSyncing = false
                     }
                 }
-                .disabled(isSyncing || (token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                .disabled(isSyncing || isOAuthSigningIn || (token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     && !(kind.supportsCredentialLogin
                          && !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                         && !password.isEmpty)))
+                         && !password.isEmpty)
+                    && !(kind.supportsOAuth
+                         && !inoreaderAppID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                         && !inoreaderAppKey.isEmpty)))
                 .accessibilityHint("Saves the account and pulls feeds and articles into this device.")
                 if isSyncing {
                     ProgressView("Syncing feeds and articles")
@@ -621,6 +675,7 @@ struct ProviderSettingsView: View {
                 Button("Remove Account", role: .destructive) {
                     HostedConfig.clear()
                     baseURL = kind.defaultBaseURL; username = ""; token = ""; password = ""
+                    inoreaderAppID = ""; inoreaderAppKey = ""
                     Announcer.announce("Hosted account removed from this device.")
                 }
             }
@@ -630,8 +685,109 @@ struct ProviderSettingsView: View {
             if let config = HostedConfig.load() {
                 restoringSavedAccount = config.kind != kind
                 kind = config.kind; baseURL = config.baseURL; username = config.username; token = config.token
+                inoreaderAppID = config.inoreaderAppID; inoreaderAppKey = config.inoreaderAppKey
             }
         }
+    }
+
+    /// Inoreader OAuth sign-in (#6): a web session to Inoreader's
+    /// authorization page, back through blindrss://inoreader/oauth.
+    /// The state value ties the answer to this attempt; the code is
+    /// exchanged, validated by a sync, and only then saved, exactly
+    /// like the credential and pasted-token paths above.
+    private func signInWithInoreader() {
+        let appID = inoreaderAppID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let appKey = inoreaderAppKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !appID.isEmpty, !appKey.isEmpty else {
+            statusMessage = HostedLoginError.missingAppCredentials("Inoreader").localizedDescription
+            Announcer.announce(statusMessage ?? "")
+            return
+        }
+        let state = UUID().uuidString
+        oauthState = state
+        guard let url = InoreaderOAuth.authorizationURL(appID: appID, state: state) else {
+            statusMessage = "Inoreader sign-in could not start. Nothing was saved."
+            Announcer.announce(statusMessage ?? "")
+            return
+        }
+        isOAuthSigningIn = true
+        statusMessage = "Signing in to Inoreader."
+        Announcer.announce("Signing in to Inoreader.")
+        let presenter = InoreaderOAuthPresenter()
+        oauthPresenter = presenter
+        let session = ASWebAuthenticationSession(url: url, callbackURLScheme: InoreaderOAuth.callbackScheme) { callbackURL, error in
+            Task { @MainActor in
+                isOAuthSigningIn = false
+                authSession = nil
+                oauthPresenter = nil
+                if let error {
+                    if (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin {
+                        statusMessage = HostedLoginError.cancelled("Inoreader").localizedDescription
+                    } else {
+                        statusMessage = "Inoreader sign-in failed. Nothing was saved."
+                    }
+                    Announcer.announce(statusMessage ?? "")
+                    return
+                }
+                guard let callbackURL, let expectedState = oauthState else {
+                    statusMessage = "Inoreader sign-in answer was not understood. Nothing was saved."
+                    Announcer.announce(statusMessage ?? "")
+                    return
+                }
+                switch InoreaderOAuth.parseRedirect(callbackURL, expectedState: expectedState) {
+                case .failure(let loginError):
+                    statusMessage = loginError.localizedDescription
+                    Announcer.announce(statusMessage ?? "")
+                case .success(let code):
+                    await completeInoreaderSignIn(code: code, appID: appID, appKey: appKey)
+                }
+            }
+        }
+        session.prefersEphemeralWebBrowserSession = false
+        session.presentationContextProvider = presenter
+        authSession = session
+        session.start()
+    }
+
+    private func completeInoreaderSignIn(code: String, appID: String, appKey: String) async {
+        isSyncing = true
+        statusMessage = "Connecting."
+        do {
+            let tokens = try await HostedSync().exchangeInoreaderCode(
+                code: code, appID: appID, appKey: appKey)
+            var candidate = HostedConfig(
+                kind: .inoreader, baseURL: HostedProviderKind.inoreader.defaultBaseURL,
+                username: "", token: tokens.accessToken,
+                inoreaderAppID: appID, inoreaderAppKey: appKey,
+                inoreaderRefreshToken: tokens.refreshToken ?? "",
+                inoreaderTokenExpiresAt: tokens.expiresAt)
+            if candidate.inoreaderRefreshToken.isEmpty,
+               let saved = HostedConfig.load(), saved.kind == .inoreader,
+               saved.inoreaderAppID == appID {
+                candidate.inoreaderRefreshToken = saved.inoreaderRefreshToken
+            }
+            let added = try await HostedSync().sync(config: candidate, in: context, pushChanges: false)
+            if candidate.save() {
+                token = candidate.token
+                statusMessage = "Signed in to Inoreader. Sync complete. \(added) new articles."
+            } else {
+                statusMessage = "Sync complete, but the tokens could not be stored in the Keychain, so the account was not saved."
+            }
+        } catch {
+            statusMessage = "\(error.localizedDescription) The previously saved account, if any, was kept."
+        }
+        Announcer.announce(statusMessage ?? "")
+        isSyncing = false
+    }
+}
+
+/// Presentation anchor for the Inoreader web sign-in session: the
+/// key window of the active scene.
+private final class InoreaderOAuthPresenter: NSObject, ASWebAuthenticationPresentationContextProviding {
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let keyWindow = scenes.flatMap(\.windows).first(where: { $0.isKeyWindow })
+        return keyWindow ?? scenes.first?.windows.first ?? UIWindow(frame: UIScreen.main.bounds)
     }
 }
 
