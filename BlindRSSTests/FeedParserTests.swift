@@ -2306,7 +2306,7 @@ final class PermanentDeletionTombstoneTests: XCTestCase {
     }
 
     @MainActor
-    func testRemovingFeedClearsItsTombstones() throws {
+    func testRemovingFeedClearsItsTombstones() async throws {
         let container = try makeContainer()
         let context = container.mainContext
         let store = LibraryStore()
@@ -2318,7 +2318,8 @@ final class PermanentDeletionTombstoneTests: XCTestCase {
         store.deleteArticle(try XCTUnwrap(feed.articles.first), in: context)
         XCTAssertEqual(try rows(in: context).count, 1)
 
-        store.removeFeed(feed, in: context)
+        let removed = await store.removeFeed(feed, in: context)
+        XCTAssertTrue(removed)
         XCTAssertEqual(try rows(in: context).count, 0, "no orphaned tombstones")
         // Re-subscribing starts clean.
         let again = makeFeed("https://h.example/feed", in: context)
