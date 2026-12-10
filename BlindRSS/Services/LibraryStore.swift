@@ -182,6 +182,7 @@ final class LibraryStore {
         let tombstones = (try? context.fetch(FetchDescriptor<DeletedArticle>(
             predicate: #Predicate { $0.feedID == feedID }))) ?? []
         for tombstone in tombstones { context.delete(tombstone) }
+        PodcastArchiveStatusStore.clear(feedID: feedID)
         context.delete(feed)
         do {
             try context.save()
@@ -233,6 +234,10 @@ final class LibraryStore {
     /// told to skip the notification for and feeds with notifications off.
     @discardableResult
     private func apply(parsed: ParsedFeed, to feed: Feed, in context: ModelContext, quiet: Bool = false) -> (added: Int, notifiable: Int) {
+        // Seed feed lineage (#8): the URL this feed currently answers
+        // under is remembered so later archive recovery finds its
+        // history even after the publisher moves the feed.
+        PodcastArchiveStatusStore.recordKnownURLs([feed.url], feedID: feed.id)
         if !feed.titleIsCustom, feed.title != parsed.title { feed.title = parsed.title }
         if feed.feedDescription != parsed.feedDescription { feed.feedDescription = parsed.feedDescription }
         if feed.lastError != nil { feed.lastError = nil }
@@ -323,6 +328,10 @@ final class LibraryStore {
         purgeExpiredArticles(in: context)
         try? context.save()
         for feed in localFeeds { await autoDownloadPodcasts(feed: feed) }
+        // Automatic podcast archive recovery (#8) runs after the merge,
+        // off the refresh critical path; it is bounded, cooldown-gated,
+        // and inserts recovered episodes read and quiet.
+        Task { await self.recoverPodcastArchives(feeds: feeds, in: context) }
         if !quiet {
             Announcer.announce("Refresh complete. \(newTotal) new articles.")
         } else if newTotal > 0 {
@@ -581,9 +590,25 @@ final class LibraryStore {
     /// skip, article not deleted by a rule).
     // Internal, not private, so tests can refresh a feed from parsed
     // entries without the network (#9).
+    /// `recovered` marks archive recovery (#8): inserts land read and
+    /// never count toward new-article alerts, retention does not drop
+    /// the back catalogue the user asked to recover, and an episode
+    /// already stored under a changed GUID (matched by enclosure, page,
+    /// or title+date) is not inserted a second time. Tombstone
+    /// suppression (#9) applies in both modes.
     @discardableResult
-    func merge(entries: [ParsedEntry], into feed: Feed, in context: ModelContext) -> (added: Int, notifiable: Int) {
+    func merge(entries: [ParsedEntry], into feed: Feed, in context: ModelContext, recovered: Bool = false) -> (added: Int, notifiable: Int) {
         let tombstones = DeletionTombstones.index(feedID: feed.id, in: context)
+        var recoveredExistingKeys = Set<String>()
+        if recovered {
+            for article in feed.articles {
+                let prefix = "\(feed.id):"
+                let guid = article.id.hasPrefix(prefix) ? String(article.id.dropFirst(prefix.count)) : article.id
+                recoveredExistingKeys.formUnion(PodcastArchive.identityKeys(
+                    title: article.title, guid: guid, link: article.url,
+                    mediaURL: article.mediaURL, date: article.date, dateRaw: article.dateRaw))
+            }
+        }
         let ambiguousURLs = DeletionTombstoneIndex.ambiguousURLs(
             entries.map { (id: "\(feed.id):\($0.guid)", url: $0.link) })
         // One dictionary build replaces a linear scan per entry: a feed
@@ -621,9 +646,13 @@ final class LibraryStore {
                 // Only re-adds are blocked: a live article sharing the
                 // link keeps updating above.
                 if tombstones.suppressesURL(entry.link, ambiguous: ambiguousURLs) { continue }
+                // Recovered overlap (#8): the same episode under a
+                // changed GUID is already in the library.
+                if recovered, !PodcastArchive.identityKeys(for: entry).isDisjoint(with: recoveredExistingKeys) { continue }
                 // Retention: a refresh never inserts articles already
-                // past the cutoff (desktop issue #106).
-                if let cutoff, let date = entry.date, date < cutoff { continue }
+                // past the cutoff (desktop issue #106). Recovery is the
+                // explicit back-catalogue request, so it is exempt.
+                if !recovered, let cutoff, let date = entry.date, date < cutoff { continue }
                 let article = Article(
                     id: articleID, title: entry.title, url: entry.link,
                     content: entry.contentHTML.isEmpty ? (entry.summaryHTML ?? "") : entry.contentHTML,
@@ -631,6 +660,9 @@ final class LibraryStore {
                     author: entry.author, mediaURL: entry.mediaURL,
                     mediaType: entry.mediaType, feed: feed)
                 article.chapterURL = entry.chapterURL
+                // Quiet read insertion (#8): recovered history never
+                // arrives as unread alerts.
+                if recovered { article.isRead = true }
                 for parsed in entry.inlineChapters {
                     let chapter = Chapter(id: "\(articleID)-ch-\(parsed.start)", start: parsed.start,
                                           title: parsed.title, href: parsed.href, article: article)
@@ -640,8 +672,13 @@ final class LibraryStore {
                 feed.articles.append(article)
                 context.insert(article)
                 existingByID[articleID] = article
+                if recovered {
+                    recoveredExistingKeys.formUnion(PodcastArchive.identityKeys(for: entry))
+                }
                 added += 1
-                if applyFilterRules(rules: filterRules, to: article, in: context), feed.notificationsEnabled {
+                let mayNotify = applyFilterRules(rules: filterRules, to: article, in: context)
+                if recovered { article.isRead = true }
+                if mayNotify, feed.notificationsEnabled, !recovered {
                     notifiable += 1
                 }
                 if let chapterURL = entry.chapterURL {
@@ -688,22 +725,125 @@ final class LibraryStore {
         try? context.save()
     }
 
-    /// Wayback Podcast Archive: merges episodes from the oldest feed
-    /// snapshot so back catalogues appear beside current episodes.
-    func recoverArchive(feed: Feed, in context: ModelContext) async {
-        guard let snapshot = await PodcastService.waybackSnapshotURL(forFeed: feed.url) else {
-            Announcer.announce("No archived snapshot found for \(feed.title).")
-            return
+    /// Wayback Podcast Archive (#8): bounded, repeatable recovery of a
+    /// podcast back catalogue from historical feed snapshots. Every URL
+    /// the feed is known under is scanned (a changed feed URL still
+    /// recovers into the same feed), snapshots are deduplicated by
+    /// GUID/enclosure/page/title+date, and recovered episodes merge
+    /// into the ordinary feed read and quiet. Archive fetches are
+    /// cookie-free (PodcastArchive.archiveSession) even for hosted
+    /// feeds, whose credentials are never sent to web.archive.org.
+    /// A failed scan records its error in the status side-store and
+    /// leaves the library untouched.
+    @discardableResult
+    func recoverArchive(feed: Feed, in context: ModelContext, announceResult: Bool = true) async -> Int {
+        let feedTitle = feed.title
+        guard PodcastArchive.isUsableFeedURL(feed.url) else {
+            PodcastArchiveStatusStore.recordRun(feedID: feed.id, recovered: 0, snapshotsScanned: 0,
+                                                snapshotsFound: 0,
+                                                error: "This feed has no usable feed URL.")
+            if announceResult {
+                Announcer.announce("Archive recovery is not available for \(feedTitle) because its feed URL is missing.")
+            }
+            return 0
         }
-        do {
-            let (data, _) = try await URLSession.shared.data(from: snapshot)
-            let parsed = try FeedParser.parse(data: data, sourceURL: URL(string: feed.url) ?? snapshot)
-            let added = merge(entries: parsed.entries, into: feed, in: context).added
-            try context.save()
-            Announcer.announce("Archive recovery for \(feed.title) added \(added) episodes.")
-        } catch {
-            Announcer.announce("Archive recovery failed for \(feed.title).")
+        PodcastArchiveStatusStore.recordKnownURLs([feed.url], feedID: feed.id)
+        let knownURLs = PodcastArchiveStatusStore.load(feedID: feed.id).knownURLs
+        var budget = PodcastArchive.maxSnapshotsPerRun
+        var snapshotsFound = 0
+        var snapshotsScanned = 0
+        var collected: [ParsedEntry] = []
+        var discoveredLineage: [String] = []
+        for feedURL in knownURLs {
+            guard budget > 0 else { break }
+            guard let cdx = await PodcastArchive.fetchCDX(feedURL: feedURL, maxSnapshots: budget) else { continue }
+            snapshotsFound += cdx.totalFound
+            for snapshot in cdx.snapshots {
+                guard budget > 0 else { break }
+                budget -= 1
+                guard let data = await PodcastArchive.fetchSnapshotData(
+                    timestamp: snapshot.timestamp, originalURL: snapshot.originalURL) else { continue }
+                snapshotsScanned += 1
+                discoveredLineage += PodcastArchive.lineageURLs(
+                    inFeedData: data, baseURL: snapshot.originalURL)
+                let sourceURL = URL(string: snapshot.originalURL) ?? URL(string: feedURL)
+                guard let sourceURL, let parsed = try? FeedParser.parse(data: data, sourceURL: sourceURL) else { continue }
+                for entry in parsed.entries where !(entry.mediaURL ?? "").isEmpty {
+                    collected.append(entry)
+                }
+            }
         }
+        if !discoveredLineage.isEmpty {
+            PodcastArchiveStatusStore.recordKnownURLs([feed.url] + discoveredLineage, feedID: feed.id)
+        }
+        let deduped = Array(PodcastArchive.deduplicate(entries: collected)
+            .prefix(PodcastArchive.maxRecoveredEntriesPerRun))
+        let added = merge(entries: deduped, into: feed, in: context, recovered: true).added
+        try? context.save()
+        let errorMessage: String? = snapshotsScanned == 0
+            ? "No archived snapshots could be read." : nil
+        PodcastArchiveStatusStore.recordRun(feedID: feed.id, recovered: added,
+                                            snapshotsScanned: snapshotsScanned,
+                                            snapshotsFound: snapshotsFound, error: errorMessage)
+        if announceResult {
+            if snapshotsScanned == 0 {
+                Announcer.announce("No archived snapshot found for \(feedTitle).")
+            } else {
+                Announcer.announce("Archive recovery for \(feedTitle) added \(added) episodes.")
+            }
+        }
+        return added
+    }
+
+    /// Automatic recovery (#8), hooked into refresh: podcast feeds
+    /// (any stored episode with media, hosted feeds included when
+    /// their feed URL is known) whose cooldown has expired are scanned
+    /// quietly, at most a bounded number per refresh. The rest stay
+    /// due and are picked up by a later refresh.
+    func recoverPodcastArchives(feeds: [Feed], in context: ModelContext) async {
+        var scanned = 0
+        for feed in feeds {
+            guard scanned < PodcastArchive.maxAutomaticFeedsPerRun else { break }
+            guard feed.articles.contains(where: { $0.hasMedia }) else { continue }
+            guard PodcastArchiveStatusStore.isDue(feedID: feed.id) else { continue }
+            _ = await recoverArchive(feed: feed, in: context, announceResult: false)
+            scanned += 1
+        }
+    }
+
+    /// Embedded MP3/M4A chapters (#16) for one article, loaded when
+    /// playback starts. Explicit sources stay authoritative: an
+    /// article with a Podcasting 2.0 chapters URL or any chapters
+    /// already is left exactly as it is. Malformed or chapter-free
+    /// media adds nothing and says nothing.
+    @discardableResult
+    func ensureEmbeddedChapters(article: Article, in context: ModelContext) async -> Int {
+        guard article.chapters.isEmpty, article.chapterURL == nil,
+              let mediaURL = article.mediaURL, !mediaURL.isEmpty else { return 0 }
+        let parsed: [ParsedChapter]
+        if let local = DownloadService.localURL(for: article) {
+            parsed = EmbeddedChapters.localFileChapters(url: local, mediaType: article.mediaType)
+        } else {
+            parsed = await EmbeddedChapters.fetchEmbeddedChapters(
+                mediaURL: mediaURL, mediaType: article.mediaType)
+        }
+        guard !parsed.isEmpty else { return 0 }
+        // Re-check after the await: an explicit chapters load may have
+        // landed meanwhile, and it always wins.
+        var descriptor = FetchDescriptor<Article>(predicate: #Predicate { $0.id == article.id })
+        descriptor.fetchLimit = 1
+        guard let current = (try? context.fetch(descriptor))?.first,
+              current.chapters.isEmpty, current.chapterURL == nil else { return 0 }
+        for item in parsed {
+            let title = item.title.isEmpty ? "Chapter" : item.title
+            let chapter = Chapter(id: "\(current.id)-ch-\(item.start)", start: item.start,
+                                  title: title, href: item.href, article: current)
+            current.chapters.append(chapter)
+            context.insert(chapter)
+        }
+        try? context.save()
+        Announcer.announce("Found \(parsed.count) embedded chapters for \(current.title).")
+        return parsed.count
     }
 
     /// Desktop Filter Rules pipeline on arrival (core/filters.py):
