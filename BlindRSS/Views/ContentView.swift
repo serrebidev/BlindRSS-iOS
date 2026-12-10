@@ -240,6 +240,9 @@ struct ContentView: View {
         // Unstructured on purpose: leaving the app cancels the loop, and a
         // cancelled refresh would record every unfinished feed as failed.
         await Task { await autoRefresher.refreshAll(feeds: feeds, in: context, quiet: true) }.value
+        // Opt-in YouTube subscription sync (#4) rides the same
+        // periodic refresh, bounded by its own 15-minute interval.
+        await YouTubeLibrarySync.syncIfDue(in: context)
         await SpotlightIndex.update()
     }
 

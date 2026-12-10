@@ -123,6 +123,8 @@ enum BackgroundRefresh {
         guard !feeds.isEmpty else { return }
         // New articles raise a notification when that setting is on.
         await LibraryStore().refreshAll(feeds: feeds, in: context, quiet: true)
+        // Opt-in YouTube subscription sync (#4), same 15-minute bound.
+        await YouTubeLibrarySync.syncIfDue(in: context)
         await SpotlightIndex.update()
     }
 }

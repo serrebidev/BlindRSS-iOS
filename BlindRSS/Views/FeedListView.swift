@@ -318,6 +318,13 @@ struct FeedListView: View {
         .accessibilityAction { markAllRead(feed) } label: { Label("Mark All Read", systemImage: "envelope.open") }
         .accessibilityAction { editingFeed = feed } label: { Label("Edit Feed", systemImage: "pencil") }
         .accessibilityAction { archiveFeed = feed } label: { Label("Podcast Archive", systemImage: "archivebox") }
+        .accessibilityAction {
+            if YouTubeBackfill.channelID(fromFeedURL: feed.url) != nil {
+                Task { _ = await YouTubeBackfill.backfill(feed: feed, in: context) }
+            } else {
+                Announcer.announce("Backfill older videos works on YouTube channel feeds. \(feed.title) is not one.")
+            }
+        } label: { Label("Backfill Older Videos", systemImage: "clock.arrow.circlepath") }
         .accessibilityAction { deleteFeed(feed) } label: { Label("Delete", systemImage: "trash") }
     }
 

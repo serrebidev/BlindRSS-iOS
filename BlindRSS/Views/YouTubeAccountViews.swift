@@ -111,6 +111,7 @@ struct YouTubeFeedView: View {
 
     @State private var account = YouTubeAccount.shared
     @State private var videos: [YouTubeService.VideoResult] = []
+    @State private var loadError: String?
     @State private var isLoading = true
     let kind: Kind
 
@@ -129,7 +130,13 @@ struct YouTubeFeedView: View {
                 .accessibilityValue([video.channel, video.durationText].filter { !$0.isEmpty }.joined(separator: ", "))
                 .accessibilityHint("Opens this video with its player and transcript.")
             }
-            if !isLoading, videos.isEmpty {
+            if !isLoading, let loadError {
+                // A failed browse is not an empty feed (#4 audit):
+                // say which happened instead of one vague message.
+                Text(loadError)
+                    .accessibilityLabel(loadError)
+            }
+            if !isLoading, loadError == nil, videos.isEmpty {
                 Text("No videos were returned. Pull to refresh, or check that you are signed in.")
                     .accessibilityLabel("No videos were returned.")
             }
@@ -142,8 +149,94 @@ struct YouTubeFeedView: View {
 
     private func load() async {
         isLoading = true
-        videos = kind == .subscriptions ? await account.subscriptions() : await account.recommendations()
+        let result = kind == .subscriptions ? await account.subscriptionsResult() : await account.recommendationsResult()
+        switch result {
+        case .success(let loaded):
+            videos = loaded
+            loadError = nil
+            Announcer.announce("\(videos.count) videos in \(kind.title).")
+        case .failure(let error):
+            loadError = "\(error.message) Pull to refresh to try again."
+            Announcer.announce(loadError ?? error.message)
+        }
         isLoading = false
-        Announcer.announce("\(videos.count) videos in \(kind.title).")
+    }
+}
+
+/// Opt-in YouTube subscription sync settings (#4): the toggle, the
+/// category new channel feeds land in, a manual Sync Now, and the
+/// last-sync status — every control labeled for VoiceOver, and
+/// turning sync on syncs once right away.
+struct YouTubeSyncSettingsView: View {
+    @Environment(\.modelContext) private var context
+    @State private var account = YouTubeAccount.shared
+    @AppStorage(YouTubeSyncSettings.enabledKey) private var syncEnabled = false
+    @AppStorage(YouTubeSyncSettings.categoryKey) private var syncCategory = YouTubeSyncSettings.defaultCategory
+    @State private var isSyncing = false
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Sync YouTube subscriptions to my library", isOn: $syncEnabled)
+                    .accessibilityLabel("Sync YouTube subscriptions to my library")
+                    .accessibilityHint("When on, channels you subscribe to on YouTube are added as feeds in the category below, and recommendations appear as a feed in your normal article list. Syncing runs every 15 minutes and whenever you choose Sync Now.")
+                    .onChange(of: syncEnabled) { _, enabled in
+                        if enabled {
+                            Announcer.announce("YouTube subscription sync on.")
+                            Task { await syncNow() }
+                        } else {
+                            Announcer.announce("YouTube subscription sync off. Your existing feeds are unchanged.")
+                        }
+                    }
+                TextField("Sync category", text: $syncCategory)
+                    .accessibilityLabel("Sync category")
+                    .accessibilityHint("Folder new channel feeds are filed under. Use a nested path like Video, space, slash, space, YouTube for a subfolder.")
+                    .onChange(of: syncCategory) { _, newValue in
+                        YouTubeSyncSettings.category = newValue
+                    }
+                Button(isSyncing ? "Syncing" : "Sync Now") {
+                    Task { await syncNow() }
+                }
+                .disabled(isSyncing || !account.isSignedIn)
+                .accessibilityLabel(isSyncing ? "Syncing YouTube subscriptions" : "Sync Now")
+                .accessibilityHint("Adds new subscribed channels to the sync category and updates YouTube Recommendations now. A failure changes nothing in your library.")
+                if isSyncing { ProgressView("Syncing").accessibilityLabel("Syncing YouTube subscriptions") }
+            } header: {
+                Text("Subscription Sync").accessibilityAddTraits(.isHeader)
+            }
+            Section {
+                Text(lastSyncText)
+                    .accessibilityLabel(lastSyncText)
+            } header: {
+                Text("Last Sync").accessibilityAddTraits(.isHeader)
+            }
+            Section {
+                Text("Channel feeds created by sync are normal feeds. Signing out removes the YouTube Recommendations feed and these sync settings, and keeps those channel feeds.")
+                    .accessibilityLabel("Channel feeds created by sync are normal feeds. Signing out removes the YouTube Recommendations feed and these sync settings, and keeps those channel feeds.")
+            } header: {
+                Text("Signing Out").accessibilityAddTraits(.isHeader)
+            }
+        }
+        .navigationTitle("YouTube Subscription Sync")
+        .onAppear {
+            syncCategory = YouTubeSyncSettings.category
+        }
+    }
+
+    private var lastSyncText: String {
+        let status = YouTubeSyncSettings.lastStatus
+        if let last = YouTubeSyncSettings.lastSyncAt {
+            let formatter = RelativeDateTimeFormatter()
+            formatter.unitsStyle = .full
+            return "Last synced \(formatter.localizedString(for: last, relativeTo: Date())). \(status)"
+        }
+        return status.isEmpty ? "Not synced yet." : status
+    }
+
+    private func syncNow() async {
+        guard !isSyncing else { return }
+        isSyncing = true
+        _ = await YouTubeLibrarySync.syncNow(in: context)
+        isSyncing = false
     }
 }

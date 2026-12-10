@@ -296,6 +296,11 @@ struct DiscoverView: View {
                         Label("YouTube Recommendations", systemImage: "sparkles.rectangle.stack")
                     }
                     .accessibilityHint("Videos YouTube recommends for your account.")
+                    NavigationLink { YouTubeSyncSettingsView() } label: {
+                        Label("YouTube Subscription Sync", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .accessibilityLabel("YouTube Subscription Sync settings")
+                    .accessibilityHint("Adds your YouTube subscriptions to a chosen category and shows recommendations in your article list.")
                 } header: { Text("YouTube Account").accessibilityAddTraits(.isHeader) }
             }
             if !sourceFailures.isEmpty {
@@ -709,6 +714,16 @@ struct FeedEditView: View {
                     .disabled(isRefreshing)
                     .accessibilityLabel(isRefreshing ? "Refreshing \(feed.title)" : "Refresh \(feed.title)")
                     .accessibilityHint("Fetches new articles from this feed.")
+                    if YouTubeBackfill.channelID(fromFeedURL: feed.url) != nil {
+                        Button {
+                            Task { _ = await YouTubeBackfill.backfill(feed: feed, in: context) }
+                        } label: {
+                            Label("Backfill Older Videos", systemImage: "clock.arrow.circlepath")
+                        }
+                        .disabled(isRefreshing)
+                        .accessibilityLabel("Backfill older videos for \(feed.title)")
+                        .accessibilityHint("Fetches older uploads beyond the recent feed window and adds them as read, without duplicates. Run it again to continue or retry after a failure.")
+                    }
                 } header: { Text("Feed Actions").accessibilityAddTraits(.isHeader) }
                 if let description = feed.feedDescription, !description.isEmpty {
                     Section {
