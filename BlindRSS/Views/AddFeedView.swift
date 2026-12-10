@@ -197,6 +197,8 @@ struct SettingsView: View {
                     NavigationLink { SavedSearchesView() } label: { Label("Persistent Searches", systemImage: "magnifyingglass") }
                     NavigationLink { CategoriesManageView() } label: { Label("Categories", systemImage: "tag") }
                     NavigationLink { DeletedArticlesView() } label: { Label("Deleted Articles", systemImage: "trash") }
+                    NavigationLink { BackupView() } label: { Label("Back Up or Restore Library", systemImage: "externaldrive.badge.plus") }
+                        .accessibilityHint("Saves or restores the whole library, including articles, rules, searches, playback positions, and settings, without passwords or account tokens.")
                     NavigationLink { DownloadsView() } label: { Label("Downloads", systemImage: "arrow.down.circle") }
                     NavigationLink { ArticleActionOrderView() } label: { Label("Article Actions", systemImage: "list.number") }
                     Toggle("Notifications for new articles", isOn: $notificationsEnabled)
