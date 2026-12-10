@@ -21,6 +21,10 @@ struct ArticleReaderView: View {
     @State private var isTranslating = false
     @State private var threadLines: [String]?
     @State private var isFetchingThread = false
+    @State private var transcriptNote: String?
+    @State private var structuredChapters: [Chapter]?
+    @State private var youTubeComments: YouTubeService.YouTubeCommentsResult?
+    @State private var isFetchingComments = false
     @State private var isResolvingStream = false
     @State private var aiHeading: String?
     @State private var aiText: String?
@@ -148,9 +152,15 @@ struct ArticleReaderView: View {
                     appleIntelligenceSection(bodyBlocks: bodyBlocks)
                 }
 
-                if !descriptionChapters.isEmpty, article.chapters.isEmpty {
+                // Structured player chapters (#15) replace the
+                // description timestamps once loaded; until then the
+                // description list shows, as before.
+                if article.chapters.isEmpty,
+                   let fallbackChapters = (structuredChapters?.isEmpty == false ? structuredChapters : nil)
+                       ?? (descriptionChapters.isEmpty ? nil : descriptionChapters),
+                   !fallbackChapters.isEmpty {
                     Text("Chapters").font(.headline).accessibilityAddTraits(.isHeader)
-                    ForEach(descriptionChapters) { chapter in
+                    ForEach(fallbackChapters) { chapter in
                         Text("\(AudioPlayer.formatTime(chapter.start)) \(chapter.title)")
                             .accessibilityLabel("\(chapter.title), \(AudioPlayer.formatTime(chapter.start))")
                     }
@@ -189,6 +199,10 @@ struct ArticleReaderView: View {
                             Text("No transcript is available for this video.")
                                 .accessibilityLabel("No transcript is available for this video.")
                         } else {
+                            if let transcriptNote {
+                                Text(transcriptNote)
+                                    .accessibilityLabel("Captions used: \(transcriptNote).")
+                            }
                             ForEach(Array(transcript.enumerated()), id: \.offset) { _, paragraph in
                                 Text(paragraph)
                                     .accessibilityLabel(paragraph)
@@ -199,16 +213,67 @@ struct ArticleReaderView: View {
                         Button {
                             Task {
                                 isFetchingTranscript = true
-                                transcript = await YouTubeService.transcriptParagraphs(videoID: youTubeID)
+                                let result = await YouTubeService.transcript(videoID: youTubeID)
+                                transcript = result.paragraphs
+                                transcriptNote = result.track.map(YouTubeService.spokenDescription(for:))
                                 isFetchingTranscript = false
-                                Announcer.announce(transcript?.isEmpty == false
-                                    ? "Transcript loaded." : "No transcript is available for this video.")
+                                if result.paragraphs.isEmpty {
+                                    Announcer.announce("No transcript is available for this video.")
+                                } else if let transcriptNote {
+                                    Announcer.announce("Transcript loaded, \(transcriptNote).")
+                                } else {
+                                    Announcer.announce("Transcript loaded.")
+                                }
                             }
                         } label: {
                             Label(isFetchingTranscript ? "Loading Transcript" : "Load Transcript", systemImage: "captions.bubble")
                         }
                         .disabled(isFetchingTranscript)
-                        .accessibilityHint("Fetches this video's captions and shows them as text.")
+                        .accessibilityHint("Fetches this video's captions in your preferred language and shows them as text.")
+                    }
+
+                    // Public comments with attributed replies (#15).
+                    // A load failure shows its reason here and never
+                    // replaces the video or article text above.
+                    Text("Comments").font(.headline).accessibilityAddTraits(.isHeader)
+                    if let youTubeComments {
+                        if youTubeComments.commentsDisabled {
+                            Text("Comments are turned off for this video.")
+                                .accessibilityLabel("Comments are turned off for this video.")
+                        } else if youTubeComments.lines.isEmpty {
+                            Text("No public comments were available.")
+                                .accessibilityLabel("No public comments were available.")
+                        } else {
+                            ForEach(youTubeComments.lines) { line in
+                                Text(line.text)
+                                    .padding(.leading, CGFloat(line.depth) * 12)
+                                    .accessibilityLabel(line.spokenLabel)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        if let limitNote = youTubeComments.limitNote, !youTubeComments.commentsDisabled {
+                            Text(limitNote)
+                                .accessibilityLabel(limitNote)
+                        }
+                    } else {
+                        Button {
+                            Task {
+                                isFetchingComments = true
+                                youTubeComments = await YouTubeService.fetchComments(videoID: youTubeID)
+                                isFetchingComments = false
+                                if let youTubeComments {
+                                    if let limitNote = youTubeComments.limitNote {
+                                        Announcer.announce(limitNote)
+                                    } else {
+                                        Announcer.announce("Comments loaded. \(youTubeComments.lines.count) comments.")
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label(isFetchingComments ? "Loading Comments" : "Load Comments", systemImage: "text.bubble")
+                        }
+                        .disabled(isFetchingComments)
+                        .accessibilityHint("Fetches this video's public comments, including replies.")
                     }
                 }
 
@@ -289,6 +354,14 @@ struct ArticleReaderView: View {
             // blank or blocked while the full text loads (issue #61).
             if fullText == nil {
                 await loadFullText(feedText: textMemo.feedText, announceFailure: false)
+            }
+        }
+        .task {
+            // Structured YouTube chapters (#15) load in the background;
+            // the description list stays until markers replace it.
+            if let youTubeID {
+                let chapters = await YouTubeService.fetchChapters(videoID: youTubeID)
+                if !chapters.isEmpty { structuredChapters = chapters }
             }
         }
         .toolbar {
