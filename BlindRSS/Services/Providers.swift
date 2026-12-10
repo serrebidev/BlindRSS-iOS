@@ -912,6 +912,9 @@ final class HostedSync {
                 continue
             }
             let link = item.canonical?.first?.href ?? item.alternate?.first?.href ?? ""
+            // Re-adds only (#9): an upstream id change for the same
+            // link must not resurrect a deleted article, while a live
+            // article sharing a link keeps reconciling above.
             if tombstones.suppressesURL(link, ambiguous: ambiguousByFeedID[feed.id] ?? []) { continue }
             let article = Article(id: articleID, title: item.title ?? "Untitled", url: link,
                                   content: item.content?.content ?? item.summary?.content ?? "",

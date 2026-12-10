@@ -93,6 +93,8 @@
 		0000000000000000C0FFEE3C /* DiscoverNotifyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE3B /* DiscoverNotifyTests.swift */; };
 		0000000000000000C0FFEE3E /* YouTubeLibraryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE3D /* YouTubeLibraryTests.swift */; };
 		0000000000000000C0FFEE40 /* HostedOAuthPagingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE3F /* HostedOAuthPagingTests.swift */; };
+		A11E0000000000000000BA01 /* ReaderBlockViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11E0000000000000000BF01 /* ReaderBlockViews.swift */; };
+		A11E0000000000000000BA02 /* ReaderBlockViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11E0000000000000000BF02 /* ReaderBlockViews.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -160,6 +162,8 @@
 		A11E0000000000000000AF03 /* AppIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppIntents.swift; sourceTree = "<group>"; };
 		ABF93ABED069888B4116F36A /* YouTubeAuth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../BlindRSS/Services/YouTubeAuth.swift"; sourceTree = "<group>"; };
 		A11E0000000000000000AF02 /* AppleIntelligence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../BlindRSS/Services/AppleIntelligence.swift"; sourceTree = "<group>"; };
+		A11E0000000000000000BF01 /* ReaderBlockViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderBlockViews.swift; sourceTree = "<group>"; };
+		A11E0000000000000000BF02 /* ReaderBlockViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../BlindRSS/Views/ReaderBlockViews.swift"; sourceTree = "<group>"; };
 		CC20FFD5E49F4FFAE37E173C /* YouTubeAccountViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouTubeAccountViews.swift; sourceTree = "<group>"; };
 		0000000000000000C0FFEE01 /* LibraryBackup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryBackup.swift; sourceTree = "<group>"; };
 		0000000000000000C0FFEE03 /* LibraryBackup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../BlindRSS/Services/LibraryBackup.swift"; sourceTree = "<group>"; };
@@ -298,6 +302,7 @@
 				0000000000000000C0FFEE29 /* BackupViews.swift */,
 				0000000000000000C0FFEE2B /* DiscussionViews.swift */,
 				0000000000000000C0FFEE2D /* HostedPagingViews.swift */,
+				A11E0000000000000000BF01 /* ReaderBlockViews.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -343,6 +348,7 @@
 				0000000000000000C0FFEE3B /* DiscoverNotifyTests.swift */,
 				0000000000000000C0FFEE3D /* YouTubeLibraryTests.swift */,
 				0000000000000000C0FFEE3F /* HostedOAuthPagingTests.swift */,
+				A11E0000000000000000BF02 /* ReaderBlockViews.swift */,
 			);
 			path = BlindRSSTests;
 			sourceTree = "<group>";
@@ -524,6 +530,7 @@
 				0000000000000000C0FFEE2A /* BackupViews.swift in Sources */,
 				0000000000000000C0FFEE2C /* DiscussionViews.swift in Sources */,
 				0000000000000000C0FFEE2E /* HostedPagingViews.swift in Sources */,
+				A11E0000000000000000BA01 /* ReaderBlockViews.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -569,6 +576,7 @@
 				0000000000000000C0FFEE3C /* DiscoverNotifyTests.swift in Sources */,
 				0000000000000000C0FFEE3E /* YouTubeLibraryTests.swift in Sources */,
 				0000000000000000C0FFEE40 /* HostedOAuthPagingTests.swift in Sources */,
+				A11E0000000000000000BA02 /* ReaderBlockViews.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

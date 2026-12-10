@@ -2516,7 +2516,8 @@ final class PermanentDeletionTombstoneTests: XCTestCase {
         store.deleteArticle(try XCTUnwrap(feed.articles.first), in: context)
         XCTAssertEqual(try rows(in: context).count, 1)
 
-        _ = await store.removeFeed(feed, in: context)
+        let removed = await store.removeFeed(feed, in: context)
+        XCTAssertTrue(removed)
         XCTAssertEqual(try rows(in: context).count, 0, "no orphaned tombstones")
         // Re-subscribing starts clean.
         let again = makeFeed("https://h.example/feed", in: context)
@@ -2687,11 +2688,11 @@ final class HostedSubscriptionTests: XCTestCase {
     @MainActor
     private func makeStore(_ config: HostedConfig?) -> (LibraryStore, ModelContainer, ModelContext) {
         let container = try! ModelContainer(for: Feed.self, Article.self, Chapter.self,
+                                            DeletedArticle.self,
                                             configurations: ModelConfiguration(isStoredInMemoryOnly: true))
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [FakeProviderProtocol.self]
-        FakeProviderProtocol.requests = []
-        FakeProviderProtocol.responder = nil
+        FakeProviderProtocol.reset()
         let store = LibraryStore(session: URLSession(configuration: configuration),
                                  hostedConfig: { config })
         return (store, container, container.mainContext)

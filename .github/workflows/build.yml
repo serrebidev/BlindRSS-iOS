@@ -41,6 +41,10 @@ jobs:
               grep -E ": error: " test.log | sort -u | head -50
               echo "== failing tests =="
               grep -E "Test case .* failed|XCTAssert|failed -|threw error|Fatal error|Crash|TEST FAILED|Failing tests:" -A3 test.log | head -200; exit 1; }
+          # Skips scroll out of the tail too, and a skipped accessibility
+          # test must never look like a pass (issue #62).
+          echo "Skipped tests:"; grep -E "Test case .* skipped" test.log || echo "  none"
+          grep -E "FullTextAuditTests" test.log || true
 
       - name: Accessibility check (a11y-check, CVS Health)
         continue-on-error: true

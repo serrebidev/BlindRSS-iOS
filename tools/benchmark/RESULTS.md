@@ -81,3 +81,30 @@ the native VoiceOver reader is unchanged.
 Recommendation: keep the Swift extractor. Revisit only if a future
 Defuddle release adds structured-data extraction and materially
 better furniture removal, re-running this benchmark first.
+
+## Harness fixes after this run (2026-12-10, issue #64 audit)
+
+The numbers above are unchanged and were not rerun: run_benchmark.py
+always compiles the Swift driver with swiftc and the Rust driver with
+cargo, and app builds belong on GitHub runners, so a rerun waits for a
+runner route or an explicit local-build request. Three harness defects
+named in the audit are fixed, with stdlib tests in
+test_run_benchmark.py (8 tests, no engines or network):
+
+- A failed engine now aborts the benchmark with its exit code and
+  stderr instead of scoring empty output. No engine failed in the
+  recorded run, so this alone shifts nothing.
+- The Rust heading check required only a structured line containing
+  the heading words. It now requires the actual "Heading level N:"
+  marker, and the Rust driver enables the headings and lists
+  structure options (the default is tables only, so the recorded
+  Rust structured text carried no heading markers at all). The
+  recorded "Rust heading preserved: True" was therefore unproven by
+  the old check; on a rerun it must earn it, and Rust list lines gain
+  bullet markers.
+- "Median latency across fixtures" was the upper-middle of six values;
+  it is now the true median, so that one totals figure per engine
+  will shift slightly (per-fixture medians are unaffected).
+
+The keep-the-Swift-extractor recommendation does not rest on any of
+the three: missing, clutter, per-fixture latency, and memory stand.

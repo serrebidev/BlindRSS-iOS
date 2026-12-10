@@ -22,6 +22,7 @@ Usage: python3 tools/benchmark/run_benchmark.py
 import json
 import os
 import re
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -92,6 +93,12 @@ def run_timed(cmd):
                 rss = int(m.group(1)) / (1024 * 1024)
         except OSError:
             pass
+        if proc.returncode != 0:
+            # A failed engine must abort the benchmark, never score as
+            # empty output (issue #64 harness audit).
+            raise RuntimeError(
+                f"benchmark engine failed ({proc.returncode}): {cmd!r}\n"
+                f"{proc.stderr.strip()[-2000:]}")
         return proc.stdout, rss, proc.returncode
     finally:
         os.unlink(timefile)
@@ -122,6 +129,24 @@ def score(lines, spec):
     missing = [m for m in spec["expected"] if m not in text]
     clutter = [c for c in spec["clutter"] if c in text]
     return missing, clutter
+
+
+def heading_preserved(engine, stdout, heading="Season results"):
+    """True only when the heading survives AS a heading. Swift and
+    Defuddle drivers flag heading blocks "H: "; the Rust structured
+    text marks them "Heading level N: " (the driver enables the
+    headings structure option). A plain line containing the words is
+    not a preserved heading (issue #64 harness audit)."""
+    if engine == "rust":
+        pattern = re.compile(r"^S: Heading level [1-6]: " + re.escape(heading) + r"\b")
+        return any(pattern.search(l) for l in stdout.splitlines())
+    return any(l.startswith("H: ") and heading in l for l in stdout.splitlines())
+
+
+def median_latency(values):
+    """True median; with six fixtures the old sorted()[len//2] was the
+    upper-middle value, not the median (issue #64 harness audit)."""
+    return statistics.median(values)
 
 
 def main():
@@ -171,10 +196,7 @@ def main():
 
     # Structure detail for structure.html.
     def heading_ok(engine):
-        stdout = raw[engine]["structure.html"][0]
-        if engine == "rust":
-            return any(l.startswith("S: ") and "Season results" in l for l in stdout.splitlines())
-        return any(l.startswith("H: ") and "Season results" in l for l in stdout.splitlines())
+        return heading_preserved(engine, raw[engine]["structure.html"][0])
 
     def table_row_ok(engine):
         _, lines, structured = raw[engine]["structure.html"]
@@ -217,7 +239,7 @@ def main():
         med = [results[engine][f]["median_ms"] for f in MANIFEST]
         lines_out.append(f"- {engine}: missing paragraphs total {totals[engine]['missing']}, "
                          f"clutter total {totals[engine]['clutter']}, "
-                         f"median latency across fixtures {sorted(med)[len(med)//2]} ms")
+                         f"median latency across fixtures {median_latency(med)} ms")
     lines_out.append("")
     lines_out.append("Raw results JSON: results.json in this folder.\n")
     (BENCH / "RESULTS.md").write_text("\n".join(lines_out))

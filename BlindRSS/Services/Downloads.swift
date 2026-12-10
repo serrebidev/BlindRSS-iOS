@@ -475,20 +475,34 @@ final class FullTextCache {
     static let shared = FullTextCache()
 
     private(set) var blocksByID: [String: [ReaderBlock]] = [:]
+    /// The reader settings each entry was extracted under. Links, image
+    /// descriptions, bullets, and quote markers are baked into the
+    /// blocks, so an entry made under other settings is stale and is
+    /// fetched again (issue #62: turning reader.links or reader.altText
+    /// on showed no change for articles already prefetched).
+    private var settingsByID: [String: String] = [:]
     private var order: [String] = []
     private var inFlight: Set<String> = []
     private let limit = 200
 
-    func blocks(for articleID: String) -> [ReaderBlock]? { blocksByID[articleID] }
-
-    func spokenText(for articleID: String) -> String? {
-        blocksByID[articleID].map { $0.map(\.text).joined(separator: "\n") }
+    func blocks(for articleID: String) -> [ReaderBlock]? {
+        settingsByID[articleID] == HTMLText.presentationSignature ? blocksByID[articleID] : nil
     }
 
-    func store(_ blocks: [ReaderBlock], for articleID: String) {
+    func spokenText(for articleID: String) -> String? {
+        blocks(for: articleID).map { $0.map(\.text).joined(separator: "\n") }
+    }
+
+    func store(_ blocks: [ReaderBlock], for articleID: String,
+               settings: String = HTMLText.presentationSignature) {
         if blocksByID[articleID] == nil { order.append(articleID) }
         blocksByID[articleID] = blocks
-        while order.count > limit { blocksByID.removeValue(forKey: order.removeFirst()) }
+        settingsByID[articleID] = settings
+        while order.count > limit {
+            let evicted = order.removeFirst()
+            blocksByID.removeValue(forKey: evicted)
+            settingsByID.removeValue(forKey: evicted)
+        }
     }
 
     /// Fetches in the background when needed. When the feed already
@@ -498,15 +512,16 @@ final class FullTextCache {
     /// stay silent here; the reader's Fetch Full Text button reports
     /// them when the user asks directly.
     func prefetch(articleID: String, url: String, feedText: String) {
-        guard blocksByID[articleID] == nil, !inFlight.contains(articleID) else { return }
+        guard blocks(for: articleID) == nil, !inFlight.contains(articleID) else { return }
         inFlight.insert(articleID)
+        let settings = HTMLText.presentationSignature
         Task {
             defer { inFlight.remove(articleID) }
             do {
                 store(try await FullTextService.fetchFullText(articleID: articleID, url: url, feedText: feedText).blocks,
-                      for: articleID)
+                      for: articleID, settings: settings)
             } catch FullTextService.Failure.notLonger {
-                store(HTMLText.blocks(fromPlainText: feedText), for: articleID)
+                store(HTMLText.blocks(fromPlainText: feedText), for: articleID, settings: settings)
             } catch {}
         }
     }

@@ -14,6 +14,12 @@ enum HTMLText {
     static var presentationQuotes: Bool { UserDefaults.standard.bool(forKey: "reader.quotes") }
     static var presentationLinks: Bool { UserDefaults.standard.bool(forKey: "reader.links") }
     static var presentationAltText: Bool { UserDefaults.standard.bool(forKey: "reader.altText") }
+    /// The presentation settings above as one value: blocks extracted
+    /// under a different value read differently (FullTextCache).
+    static var presentationSignature: String {
+        [presentationBullets, presentationQuotes, presentationLinks, presentationAltText]
+            .map { $0 ? "1" : "0" }.joined()
+    }
 
     /// Rewrites <a href>text</a> as "text (URL)" so links stay usable
     /// once tags are stripped (desktop presentation links toggle).
