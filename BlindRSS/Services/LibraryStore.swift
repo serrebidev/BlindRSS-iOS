@@ -195,6 +195,13 @@ final class LibraryStore {
     }
 
     func refresh(feed: Feed, in context: ModelContext) async {
+        // The persisted YouTube recommendations feed (#4) has no
+        // RSS to fetch: its refresh is the account browse, and a
+        // failure there is reported without touching its rows.
+        if YouTubeLibrarySync.isRecommendationsFeed(feed) {
+            _ = await YouTubeLibrarySync.refreshRecommendations(feed: feed, in: context)
+            return
+        }
         if feed.isHosted {
             await syncHosted(in: context)
             return
@@ -278,7 +285,16 @@ final class LibraryStore {
             newTotal += hostedAdded
             notifyTotal += hostedAdded
         }
-        let localFeeds = feeds.filter { !$0.isHosted }
+        // The recommendations feed refreshes through the account
+        // (#4), never as RSS, and its new rows raise no new-article
+        // notification: it is a rolling snapshot, not a subscription.
+        let localFeeds = feeds.filter { !$0.isHosted && !YouTubeLibrarySync.isRecommendationsFeed($0) }
+        for feed in feeds where YouTubeLibrarySync.isRecommendationsFeed(feed) {
+            if case .success(let added) = await YouTubeLibrarySync.refreshRecommendations(
+                feed: feed, in: context, quiet: quiet) {
+                newTotal += added
+            }
+        }
         let feedsByID = Dictionary(localFeeds.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let jobs: [(Feed, URL)] = localFeeds.compactMap { feed in
             URL(string: feed.url).map { (feed, $0) }

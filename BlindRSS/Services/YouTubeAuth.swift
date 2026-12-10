@@ -193,8 +193,25 @@ enum YouTubeTVAuth {
 
     /// Authenticated TV browse: Subscriptions ("FEsubscriptions") and
     /// Home/Recommendations ("default"), the BrowseApiHelper ids.
-    static func browse(browseID: String, accessToken: String) async -> Data? {
-        guard let url = URL(string: "https://www.youtube.com/youtubei/v1/browse?key=\(apiKey)&prettyPrint=false") else { return nil }
+    /// `continuation` pages further into a browse result when the
+    /// caller passes the token a previous page carried.
+    static func browse(browseID: String, continuation: String? = nil, accessToken: String) async -> Data? {
+        switch await browseResult(browseID: browseID, continuation: continuation, accessToken: accessToken) {
+        case .success(let data): return data
+        case .failure: return nil
+        }
+    }
+
+    /// The same browse, keeping failure distinct from an empty
+    /// success (#4 audit): a revoked sign-in or a network failure is
+    /// an error the caller must not read as "the account is now
+    /// empty", so callers syncing into the library use this result
+    /// and change nothing on failure.
+    static func browseResult(browseID: String, continuation: String? = nil,
+                             accessToken: String) async -> Result<Data, YouTubeAccountError> {
+        guard let url = URL(string: "https://www.youtube.com/youtubei/v1/browse?key=\(apiKey)&prettyPrint=false") else {
+            return .failure(.network)
+        }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 30
@@ -202,14 +219,107 @@ enum YouTubeTVAuth {
         request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue(referer, forHTTPHeaderField: "Referer")
-        request.httpBody = try? JSONSerialization.data(withJSONObject: [
+        var body: [String: Any] = [
             "context": ["client": ["clientName": clientName, "clientVersion": clientVersion,
                                    "clientScreen": "WATCH", "userAgent": userAgent, "hl": "en"]],
             "browseId": browseID,
-        ])
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-        return data
+        ]
+        if let continuation, !continuation.isEmpty { body["continuation"] = continuation }
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        guard let (data, response) = try? await URLSession.shared.data(for: request) else {
+            return .failure(.network)
+        }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else { return .failure(.httpStatus(status)) }
+        return .success(data)
+    }
+
+    // MARK: Subscribed channels (pure, unit-tested)
+
+    /// One subscribed channel from the TV "FEchannels" browse page:
+    /// the stable channel id the subscription sync deduplicates by,
+    /// and its display title.
+    struct ChannelRef: Equatable, Sendable {
+        var channelID: String
+        var title: String
+    }
+
+    /// `[(channel_id, title)]` from a TV ``FEchannels`` browse
+    /// response (desktop parse_channels): tile renderers whose
+    /// content type is a channel, in document order, first title
+    /// wins, duplicates dropped.
+    static func parseSubscribedChannels(_ data: Data) -> [ChannelRef] {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) else { return [] }
+        var found: [String: String] = [:]
+        var order: [String] = []
+        func walk(_ value: Any?) {
+            if let dict = value as? [String: Any] {
+                if let tile = dict["tileRenderer"] as? [String: Any],
+                   (tile["contentType"] as? String) == "TILE_CONTENT_TYPE_CHANNEL",
+                   let cid = tile["contentId"] as? String, cid.hasPrefix("UC"), cid.count > 10 {
+                    if found[cid] == nil {
+                        let metadata = tile["metadata"] as? [String: Any]
+                        let renderer = metadata?["tileMetadataRenderer"] as? [String: Any]
+                        let title = (((renderer?["title"] as? [String: Any])?["simpleText"] as? String) ?? "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        found[cid] = title.isEmpty ? cid : title
+                        order.append(cid)
+                    }
+                }
+                for child in dict.values { walk(child) }
+            } else if let array = value as? [Any] {
+                array.forEach(walk)
+            }
+        }
+        walk(root)
+        return order.map { ChannelRef(channelID: $0, title: found[$0] ?? $0) }
+    }
+
+    /// The continuation token a browse page carries for its next
+    /// page, if any: a continuationItemRenderer's continuation
+    /// command token, found anywhere in the response (the token
+    /// sits under contents, onResponseReceivedActions, or shelves
+    /// depending on the browse id).
+    static func continuationToken(in data: Data) -> String? {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) else { return nil }
+        var token: String?
+        func walk(_ value: Any?) {
+            guard token == nil else { return }
+            if let dict = value as? [String: Any] {
+                if let item = dict["continuationItemRenderer"] as? [String: Any],
+                   let endpoint = item["continuationEndpoint"] as? [String: Any],
+                   let command = endpoint["continuationCommand"] as? [String: Any],
+                   let value = command["token"] as? String, !value.isEmpty {
+                    token = value
+                    return
+                }
+                for child in dict.values { walk(child) }
+            } else if let array = value as? [Any] {
+                for child in array { walk(child); if token != nil { return } }
+            }
+        }
+        walk(root)
+        return token
+    }
+}
+
+/// Why an account browse failed, kept distinct from a successful
+/// empty page (#4): sync deletes nothing on any of these.
+enum YouTubeAccountError: Error, Equatable, Sendable {
+    case notSignedIn
+    case network
+    case httpStatus(Int)
+    case noSubscriptions
+    case noRecommendations
+
+    var message: String {
+        switch self {
+        case .notSignedIn: return "You are not signed in to YouTube."
+        case .network: return "YouTube could not be reached. Check the connection and try again."
+        case .httpStatus(let code): return "YouTube returned HTTP \(code). Your library was left unchanged."
+        case .noSubscriptions: return "YouTube returned no subscriptions. Nothing was changed."
+        case .noRecommendations: return "YouTube returned no recommendations. Nothing was changed."
+        }
     }
 }
 
@@ -285,22 +395,79 @@ final class YouTubeAccount {
         accessToken = nil
         accessTokenExpiry = .distantPast
         isSignedIn = false
+        // Account-specific sync settings go with the sign-in (#4);
+        // the persisted recommendations feed is removed by
+        // YouTubeLibrarySync.removeAccountData, which needs the
+        // model context this type does not hold. Normal channel
+        // feeds are never touched here.
+        YouTubeSyncSettings.clearAccountData()
         Announcer.announce("Signed out of YouTube.")
     }
 
     /// The signed-in Subscriptions feed (latest uploads across the
     /// account's subscriptions), as video results.
     func subscriptions() async -> [YouTubeService.VideoResult] {
-        guard let token = await validAccessToken(),
-              let data = await YouTubeTVAuth.browse(browseID: "FEsubscriptions", accessToken: token) else { return [] }
-        return YouTubeService.parseSearchResults(data)
+        switch await subscriptionsResult() {
+        case .success(let videos): return videos
+        case .failure: return []
+        }
+    }
+
+    func subscriptionsResult() async -> Result<[YouTubeService.VideoResult], YouTubeAccountError> {
+        await browseVideos(browseID: "FEsubscriptions")
     }
 
     /// The signed-in Home feed: YouTube's recommendations for the
     /// account (TV browse id "default").
     func recommendations() async -> [YouTubeService.VideoResult] {
-        guard let token = await validAccessToken(),
-              let data = await YouTubeTVAuth.browse(browseID: "default", accessToken: token) else { return [] }
-        return YouTubeService.parseSearchResults(data)
+        switch await recommendationsResult() {
+        case .success(let videos): return videos
+        case .failure: return []
+        }
+    }
+
+    func recommendationsResult() async -> Result<[YouTubeService.VideoResult], YouTubeAccountError> {
+        await browseVideos(browseID: "default")
+    }
+
+    private func browseVideos(browseID: String) async -> Result<[YouTubeService.VideoResult], YouTubeAccountError> {
+        guard let token = await validAccessToken() else { return .failure(isSignedIn ? .network : .notSignedIn) }
+        switch await YouTubeTVAuth.browseResult(browseID: browseID, accessToken: token) {
+        case .success(let data): return .success(YouTubeService.parseSearchResults(data))
+        case .failure(let error): return .failure(error)
+        }
+    }
+
+    /// Pages bound for the subscribed-channel list, and the most
+    /// channels one sync will walk: enough for a large account,
+    /// never an unbounded crawl.
+    static let maxChannelPages = 8
+    static let maxChannels = 1000
+
+    /// The account's subscribed channels (TV "FEchannels"), walked
+    /// through continuations up to the page bound. An empty result
+    /// is reported as an error, never as "unsubscribed from
+    /// everything" (desktop list_subscriptions): a changed response
+    /// shape must not look like an empty account.
+    func subscribedChannels() async -> Result<[YouTubeTVAuth.ChannelRef], YouTubeAccountError> {
+        guard let token = await validAccessToken() else { return .failure(isSignedIn ? .network : .notSignedIn) }
+        var channels: [YouTubeTVAuth.ChannelRef] = []
+        var seen = Set<String>()
+        var continuation: String?
+        pages: for _ in 0..<Self.maxChannelPages {
+            switch await YouTubeTVAuth.browseResult(browseID: "FEchannels", continuation: continuation, accessToken: token) {
+            case .failure(let error): return .failure(error)
+            case .success(let data):
+                for channel in YouTubeTVAuth.parseSubscribedChannels(data)
+                where seen.insert(channel.channelID).inserted {
+                    channels.append(channel)
+                }
+                if channels.count >= Self.maxChannels { break pages }
+                guard let next = YouTubeTVAuth.continuationToken(in: data), next != continuation else { break pages }
+                continuation = next
+            }
+        }
+        guard !channels.isEmpty else { return .failure(.noSubscriptions) }
+        return .success(channels)
     }
 }

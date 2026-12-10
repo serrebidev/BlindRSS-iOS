@@ -213,13 +213,18 @@ struct SettingsView: View {
                     if youtubeAccount.isSignedIn {
                         Text("Signed in to YouTube")
                             .accessibilityLabel("Signed in to YouTube")
-                        Text("Subscriptions and Recommendations are in Search Feeds and Podcasts.")
+                        Text("Subscriptions and Recommendations are in Search Feeds and Podcasts, with subscription sync settings there too.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Button("Sign Out of YouTube", role: .destructive) {
+                            // Account-specific data goes with the
+                            // sign-in (#4): the recommendations feed
+                            // and sync settings. Normal channel
+                            // feeds are kept on purpose.
+                            YouTubeLibrarySync.removeAccountData(in: context)
                             youtubeAccount.signOut()
                         }
-                        .accessibilityHint("Removes the saved YouTube sign-in from this device.")
+                        .accessibilityHint("Removes the saved YouTube sign-in, the YouTube Recommendations feed, and the sync settings from this device. Channel feeds you subscribed to stay in your library.")
                     } else {
                         Button {
                             showingYouTubeSignIn = true
