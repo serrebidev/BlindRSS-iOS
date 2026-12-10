@@ -57,11 +57,10 @@ struct DiscussionCommentsView: View {
         thread.comments.firstIndex { $0.id == id }
     }
 
-    @ViewBuilder
     private func commentView(_ comment: ForumService.ThreadLine, at index: Int) -> some View {
         let parent = ForumService.parent(of: comment, in: thread)
         let label = ForumService.spokenLabel(for: comment, in: thread)
-        let content = VStack(alignment: .leading, spacing: 2) {
+        return VStack(alignment: .leading, spacing: 2) {
             Text("\(comment.depth > 0 ? "Level \(comment.depth)" : "Top-level comment") · \(comment.author)")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
@@ -78,19 +77,24 @@ struct DiscussionCommentsView: View {
                 ? "Top-level comment."
                 : "Its parent comment is not in the loaded part of this discussion."))
         .accessibilityFocused($focusedCommentKey, equals: key(for: comment, at: index))
-        // The custom action is added directly on the built view, and
-        // only when the parent comment is actually loaded, so a reply
-        // whose parent was cut by a cap offers no action that goes
-        // nowhere. (Applied via a ViewModifier on Content, this host's
-        // compiler has no accessibilityCustomAction member there.)
-        if let parent {
-            content.accessibilityCustomAction("Jump to parent comment") {
-                guard let parentIndex = commentIndex(ofID: parent.id) else { return }
-                focusedCommentKey = key(for: parent, at: parentIndex)
-                Announcer.announce("Parent comment by \(parent.author), level \(parent.depth).")
+        // SwiftUI's View has no accessibilityCustomAction(_:_:) member in
+        // this SDK (that name is not a SwiftUI View API here; both the
+        // stored-view and ViewModifier-Content call sites failed with
+        // "some View has no member"). Named actions go through the
+        // accessibilityActions builder instead, as in ArticleListView.
+        // The action is present only when the parent comment is actually
+        // loaded, so a reply whose parent was cut by a cap offers no
+        // action that goes nowhere.
+        .accessibilityActions {
+            if let parent {
+                Button {
+                    guard let parentIndex = commentIndex(ofID: parent.id) else { return }
+                    focusedCommentKey = key(for: parent, at: parentIndex)
+                    Announcer.announce("Parent comment by \(parent.author), level \(parent.depth).")
+                } label: {
+                    Text("Jump to parent comment")
+                }
             }
-        } else {
-            content
         }
     }
 }
