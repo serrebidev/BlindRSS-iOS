@@ -39,6 +39,10 @@ jobs:
             CODE_SIGNING_ALLOWED=NO test 2>&1 | tee test.log | tail -60 || {
               # Compiler errors scroll out of the tail above; list them.
               grep -E ": error: " test.log | sort -u | head -50; exit 1; }
+          # Skips scroll out of the tail too, and a skipped accessibility
+          # test must never look like a pass (issue #62).
+          echo "Skipped tests:"; grep -E "Test case .* skipped" test.log || echo "  none"
+          grep -E "FullTextAuditTests" test.log || true
 
       - name: Accessibility check (a11y-check, CVS Health)
         continue-on-error: true
