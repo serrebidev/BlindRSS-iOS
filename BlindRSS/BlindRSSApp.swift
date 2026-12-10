@@ -5,9 +5,44 @@
 import BackgroundTasks
 import SwiftData
 import SwiftUI
+import UIKit
+import UserNotifications
+
+/// Taps on article notifications (#20): the article id rides in the
+/// notification's userInfo. It is stashed for a cold launch (ContentView
+/// consumes the stash once the library is ready) and also handed to
+/// AppNavigator, the existing Siri and Spotlight open path, when the
+/// app is already running.
+final class BlindRSSNotificationDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    func application(_ application: UIApplication,
+                     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        UNUserNotificationCenter.current().delegate = self
+        return true
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        if let articleID = response.notification.request.content.userInfo["articleID"] as? String,
+           !articleID.isEmpty {
+            PendingArticleRouter.stash(articleID: articleID)
+            Task { @MainActor in
+                AppNavigator.shared.articleIDToOpen = articleID
+            }
+        }
+        completionHandler()
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .sound])
+    }
+}
 
 @main
 struct BlindRSSApp: App {
+    @UIApplicationDelegateAdaptor(BlindRSSNotificationDelegate.self) private var appDelegate
     @State private var player = AudioPlayer()
 
     init() {

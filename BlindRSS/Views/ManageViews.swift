@@ -213,12 +213,73 @@ struct DiscoverView: View {
     @State private var podcasts: [PodcastService.SearchResult] = []
     @State private var feeds: [PodcastService.FeedResult] = []
     @State private var videos: [YouTubeService.VideoResult] = []
+    @State private var sourceFailures: [SourceFailure] = []
     @State private var youtubeAccount = YouTubeAccount.shared
     @State private var isSearching = false
     @State private var hasSearched = false
+    // Persisted discovery choices (#19), desktop discovery_country and
+    // discovery_language equivalents. Empty means the device locale.
+    @AppStorage("discoverSource") private var discoverSourceRaw = DiscoverSource.all.rawValue
+    @AppStorage("discoverCountry") private var discoverCountry = ""
+    @AppStorage("discoverLanguage") private var discoverLanguage = ""
+
+    private var selectedSource: DiscoverSource {
+        DiscoverSource(rawValue: discoverSourceRaw) ?? .all
+    }
+
+    private var resolvedLocale: DiscoverLocale {
+        DiscoverLocale.resolve(storedCountry: discoverCountry, storedLanguage: discoverLanguage)
+    }
 
     var body: some View {
         List {
+            Section {
+                Picker("Discovery source", selection: $discoverSourceRaw) {
+                    ForEach(DiscoverSource.allCases) { source in
+                        Text(source.title).tag(source.rawValue)
+                    }
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("Discovery source")
+                .accessibilityValue(selectedSource.title)
+                .accessibilityHint("Chooses which directories to search. All sources searches every directory at once.")
+                if selectedSource.selectionSupportsLocale {
+                    Picker("Discovery country", selection: $discoverCountry) {
+                        Text("Device default (\(DiscoverLocale.device.country))").tag("")
+                        ForEach(DiscoverLocale.countryChoices, id: \.code) { choice in
+                            Text("\(choice.name) (\(choice.code))").tag(choice.code)
+                        }
+                    }
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel("Discovery country")
+                    .accessibilityValue(discoverCountry.isEmpty
+                                        ? "Device default, \(DiscoverLocale.device.country)"
+                                        : (DiscoverLocale.countryChoices.first { $0.code == discoverCountry }?.name ?? discoverCountry))
+                    .accessibilityHint("Scopes Apple Podcasts and Google News results to this country's storefront and edition. Other directories have no country setting.")
+                    Picker("Discovery language", selection: $discoverLanguage) {
+                        Text("Device default (\(DiscoverLocale.device.language))").tag("")
+                        ForEach(DiscoverLocale.languageChoices, id: \.code) { choice in
+                            Text(choice.name).tag(choice.code)
+                        }
+                    }
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel("Discovery language")
+                    .accessibilityValue(discoverLanguage.isEmpty
+                                        ? "Device default, \(DiscoverLocale.device.language)"
+                                        : (DiscoverLocale.languageChoices.first { $0.code == discoverLanguage }?.name ?? discoverLanguage))
+                    .accessibilityHint("Sets the language for Apple Podcasts and Google News results. Other directories have no language setting.")
+                    Text("Country and language apply to Apple Podcasts and Google News only.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Country and language apply to Apple Podcasts and Google News. Choose All sources, All podcast sources, All RSS feed sources, Apple Podcasts, or Google News to use them.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Country and language apply to Apple Podcasts and Google News only.")
+                }
+            } header: {
+                Text("Discovery Options").accessibilityAddTraits(.isHeader)
+            }
             Section {
                 NavigationLink { AwesomeRSSView() } label: {
                     Label("Browse Awesome RSS Catalogue", systemImage: "books.vertical")
@@ -236,6 +297,17 @@ struct DiscoverView: View {
                     }
                     .accessibilityHint("Videos YouTube recommends for your account.")
                 } header: { Text("YouTube Account").accessibilityAddTraits(.isHeader) }
+            }
+            if !sourceFailures.isEmpty {
+                Section {
+                    ForEach(sourceFailures) { failure in
+                        Text("\(failure.source.title): \(failure.message)")
+                            .foregroundStyle(.secondary)
+                            .accessibilityElement(children: .combine)
+                            .accessibilityLabel("\(failure.source.title) could not be searched. \(failure.message)")
+                            .accessibilityHint("Results from the other sources are still shown below.")
+                    }
+                } header: { Text("Sources That Could Not Be Searched").accessibilityAddTraits(.isHeader) }
             }
             if !videos.isEmpty {
                 Section {
@@ -256,7 +328,8 @@ struct DiscoverView: View {
             if !podcasts.isEmpty {
                 Section {
                     ForEach(podcasts) { result in
-                        subscribeButton(title: result.title, detail: result.artistName ?? "Podcast",
+                        subscribeButton(title: result.title,
+                                        detail: "Apple Podcasts, \(result.artistName ?? "Podcast")",
                                         feedURL: result.feedUrl)
                     }
                 } header: { Text("Podcasts").accessibilityAddTraits(.isHeader) }
@@ -266,7 +339,8 @@ struct DiscoverView: View {
             ForEach(groupedFeeds, id: \.source) { group in
                 Section {
                     ForEach(group.results) { result in
-                        subscribeButton(title: result.title, detail: result.website ?? "RSS feed",
+                        subscribeButton(title: result.title,
+                                        detail: "\(group.source), \(result.website ?? "RSS feed")",
                                         feedURL: result.url)
                     }
                 } header: { Text(group.source).accessibilityAddTraits(.isHeader) }
@@ -318,36 +392,25 @@ struct DiscoverView: View {
         podcasts = []
         feeds = []
         videos = []
-        if PodcastService.looksLikeURL(trimmed), let page = URL(string: trimmed.hasPrefix("http") ? trimmed : "https://\(trimmed)") {
-            // URL: page discovery plus feedsearch.dev, and try it AS a feed.
-            async let discovered = FullTextService.discoverFeeds(pageURL: page)
-            async let searched = PodcastService.searchFeedsearch(siteURL: page.absoluteString)
-            var found = await searched.map { result in
-                var copy = result
-                if copy.source.isEmpty { copy.source = "Site" }
-                return copy
-            }
-            for item in await discovered where !found.contains(where: { $0.url == item.url.absoluteString }) {
-                found.append(.init(title: item.title, url: item.url.absoluteString, website: page.absoluteString, source: "Site"))
-            }
-            feeds = found
-        } else {
-            // Name: Apple Podcasts, gPodder, and the desktop's keyless
-            // directories together, plus YouTube video search.
-            async let podcastResults = PodcastService.searchPodcasts(term: trimmed)
-            async let feedResults = PodcastService.searchFeeds(term: trimmed)
-            async let directoryResults = DirectorySearch.searchAll(term: trimmed)
-            async let videoResults = YouTubeService.searchVideos(term: trimmed)
-            podcasts = (try? await podcastResults) ?? []
-            var combined = await feedResults
-            for result in await directoryResults where !combined.contains(where: { $0.url == result.url }) {
-                combined.append(result)
-            }
-            feeds = combined
-            videos = await videoResults
-        }
+        sourceFailures = []
+        // One search across the chosen sources (#19): a pasted URL uses
+        // Feedsearch and the website scan; a name uses the selected
+        // directories, with the chosen locale applied only where a
+        // provider takes one. Failures are labelled per source and
+        // never discard the successful results.
+        let outcome = await DiscoverySearch.search(
+            term: trimmed, selection: selectedSource, locale: resolvedLocale)
+        podcasts = outcome.podcasts
+        feeds = outcome.feeds
+        videos = outcome.videos
+        sourceFailures = outcome.failures
         isSearching = false
-        Announcer.announce("\(podcasts.count + feeds.count + videos.count) results found.")
+        var announcement = "\(outcome.resultCount) results found."
+        if !outcome.failures.isEmpty {
+            let names = outcome.failures.map(\.source.title).joined(separator: ", ")
+            announcement += " \(names) could not be searched."
+        }
+        Announcer.announce(announcement)
     }
 }
 

@@ -132,6 +132,13 @@ struct ContentView: View {
     }
 
     private func openRequestedArticle() {
+        // Cold launch from an article notification (#20): the delegate
+        // stashed the id because AppNavigator may not have been read
+        // yet when the tap landed.
+        if AppNavigator.shared.articleIDToOpen == nil,
+           let pending = PendingArticleRouter.consume() {
+            AppNavigator.shared.articleIDToOpen = pending
+        }
         guard let id = AppNavigator.shared.articleIDToOpen else { return }
         AppNavigator.shared.articleIDToOpen = nil
         let found = (try? context.fetch(FetchDescriptor<Article>(predicate: #Predicate { $0.id == id }))) ?? []

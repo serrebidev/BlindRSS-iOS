@@ -203,8 +203,12 @@ final class LibraryStore {
         guard let url = URL(string: feed.url) else { return }
         do {
             let parsed = try await fetchFeed(at: url)
-            apply(parsed: parsed, to: feed, in: context)
+            let merged = apply(parsed: parsed, to: feed, in: context)
             try? context.save()
+            // Individual notifications (#20): only this normal refresh
+            // path notifies, never add-feed, archive recovery, or other
+            // backfill merges, which also pass through merge().
+            await ArticleNotifier.postIndividualsIfEnabled(candidates: merged.candidates)
             await autoDownloadPodcasts(feed: feed)
         } catch {
             recordError(error, for: feed, in: context)
@@ -230,10 +234,13 @@ final class LibraryStore {
     }
 
     /// Updates feed state and merges entries. Callers save.
-    /// Returns (added, notifiable): notifiable excludes articles a rule
-    /// told to skip the notification for and feeds with notifications off.
+    /// Returns (added, notifiable, candidates): notifiable excludes
+    /// articles a rule told to skip the notification for and feeds with
+    /// notifications off; candidates carries every inserted article to
+    /// the individual-notification policy (#20), which applies the same
+    /// exclusions plus read state.
     @discardableResult
-    private func apply(parsed: ParsedFeed, to feed: Feed, in context: ModelContext, quiet: Bool = false) -> (added: Int, notifiable: Int) {
+    private func apply(parsed: ParsedFeed, to feed: Feed, in context: ModelContext, quiet: Bool = false) -> (added: Int, notifiable: Int, candidates: [ArticleNotificationCandidate]) {
         // Seed feed lineage (#8): the URL this feed currently answers
         // under is remembered so later archive recovery finds its
         // history even after the publisher moves the feed.
@@ -278,6 +285,7 @@ final class LibraryStore {
         defer { Self.isRefreshingAll = false }
         var newTotal = 0
         var notifyTotal = 0
+        var notifyCandidates: [ArticleNotificationCandidate] = []
         if feeds.contains(where: \.isHosted) {
             let hostedAdded = await syncHosted(in: context, quiet: quiet)
             newTotal += hostedAdded
@@ -315,6 +323,7 @@ final class LibraryStore {
                         let merged = apply(parsed: parsed, to: feed, in: context, quiet: quiet)
                         newTotal += merged.added
                         notifyTotal += merged.notifiable
+                        notifyCandidates += merged.candidates
                     case .failure(let error):
                         recordError(error, for: feed, in: context)
                     }
@@ -337,7 +346,12 @@ final class LibraryStore {
         } else if newTotal > 0 {
             Announcer.announce("\(newTotal) new articles.")
         }
-        if notifyTotal > 0, UserDefaults.standard.bool(forKey: "notificationsEnabled") {
+        // One notification call per refresh (#20): individual articles
+        // when opted in, otherwise the count notification above. Hosted
+        // sync articles have no candidates, so a hosted-only refresh
+        // still falls through to the count.
+        let postedIndividuals = await ArticleNotifier.postIndividualsIfEnabled(candidates: notifyCandidates)
+        if !postedIndividuals, notifyTotal > 0, UserDefaults.standard.bool(forKey: "notificationsEnabled") {
             let content = UNMutableNotificationContent()
             content.title = "BlindRSS"
             content.body = "\(notifyTotal) new articles."
@@ -585,9 +599,12 @@ final class LibraryStore {
     }
 
     /// Inserts new entries, updates changed ones, respects delete tombstones.
-    /// Returns how many articles were added and how many of those may
-    /// raise the new-article notification (feed not muted, no rule said
-    /// skip, article not deleted by a rule).
+    /// Returns how many articles were added, how many of those may raise
+    /// the new-article notification (feed not muted, no rule said skip,
+    /// article not deleted by a rule), and a notification candidate per
+    /// inserted article for the individual-notification policy (#20).
+    /// Tombstone-suppressed entries never reach the candidates because
+    /// they are never inserted.
     // Internal, not private, so tests can refresh a feed from parsed
     // entries without the network (#9).
     /// `recovered` marks archive recovery (#8): inserts land read and
@@ -597,7 +614,7 @@ final class LibraryStore {
     /// or title+date) is not inserted a second time. Tombstone
     /// suppression (#9) applies in both modes.
     @discardableResult
-    func merge(entries: [ParsedEntry], into feed: Feed, in context: ModelContext, recovered: Bool = false) -> (added: Int, notifiable: Int) {
+    func merge(entries: [ParsedEntry], into feed: Feed, in context: ModelContext, recovered: Bool = false) -> (added: Int, notifiable: Int, candidates: [ArticleNotificationCandidate]) {
         let tombstones = DeletionTombstones.index(feedID: feed.id, in: context)
         var recoveredExistingKeys = Set<String>()
         if recovered {
@@ -622,6 +639,7 @@ final class LibraryStore {
         let cutoff = Self.retentionCutoff
         var added = 0
         var notifiable = 0
+        var candidates: [ArticleNotificationCandidate] = []
         for entry in entries {
             let articleID = "\(feed.id):\(entry.guid)"
             if tombstones.suppressesID(articleID: articleID, alternateID: entry.guid) { continue }
@@ -676,17 +694,23 @@ final class LibraryStore {
                     recoveredExistingKeys.formUnion(PodcastArchive.identityKeys(for: entry))
                 }
                 added += 1
-                let mayNotify = applyFilterRules(rules: filterRules, to: article, in: context)
+                let ruleAllowsNotification = applyFilterRules(rules: filterRules, to: article, in: context)
                 if recovered { article.isRead = true }
-                if mayNotify, feed.notificationsEnabled, !recovered {
+                if ruleAllowsNotification, feed.notificationsEnabled, !recovered {
                     notifiable += 1
                 }
+                candidates.append(ArticleNotificationCandidate(
+                    articleID: article.id, title: article.title, feedTitle: feed.title,
+                    isUnread: !article.isRead,
+                    feedNotificationsEnabled: feed.notificationsEnabled,
+                    suppressedByRule: !ruleAllowsNotification,
+                    suppressedByTombstone: false))
                 if let chapterURL = entry.chapterURL {
                     Task { await self.loadChapters(articleID: articleID, chapterURL: chapterURL, in: context) }
                 }
             }
         }
-        return (added, notifiable)
+        return (added, notifiable, candidates)
     }
 
     /// Desktop auto-download: after refresh, download newest episodes up
