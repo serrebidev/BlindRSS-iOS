@@ -1410,6 +1410,6 @@ enum ForumService {
         request.setValue(accept, forHTTPHeaderField: "Accept")
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-        return (data, response.url)
+        return (data, response.url ?? url)
     }
 }

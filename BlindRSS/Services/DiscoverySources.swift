@@ -84,7 +84,7 @@ enum DiscoverSource: String, CaseIterable, Identifiable, Sendable {
     ]
 
     /// Address-based providers, used when the query is a URL.
-    static let urlSources: [DiscoverSource] = [.feedsearch, .websiteScan]
+    static let addressSources: [DiscoverSource] = [.feedsearch, .websiteScan]
 
     /// Sources a by-name search runs for this selection.
     func nameSources() -> [DiscoverSource] {
@@ -104,7 +104,7 @@ enum DiscoverSource: String, CaseIterable, Identifiable, Sendable {
     func urlSources() -> [DiscoverSource] {
         switch self {
         case .feedsearch, .websiteScan: return [self]
-        default: return Self.urlSources
+        default: return Self.addressSources
         }
     }
 

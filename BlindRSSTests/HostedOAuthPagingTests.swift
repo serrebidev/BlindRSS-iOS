@@ -5,7 +5,6 @@
 import Foundation
 import SwiftData
 import XCTest
-@testable import BlindRSS
 
 // Inoreader OAuth (#6) and hosted Load Older paging (#7) against the
 // fake provider session shared with FeedParserTests. No real

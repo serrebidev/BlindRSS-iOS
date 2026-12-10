@@ -119,7 +119,10 @@ enum CastService {
     static func routeSeek(to seconds: TimeInterval) -> Bool {
         guard machine.isActive, let client = session?.remoteMediaClient else { return false }
         let target = CastPosition.clamped(seconds, duration: machine.duration)
-        _ = client.seek(toTime: target)
+        let seekOptions = GCKMediaSeekOptions()
+        seekOptions.interval = target
+        seekOptions.relative = false
+        _ = client.seek(with: seekOptions)
         machine.updateStatus(position: target, duration: machine.duration,
                              isPlaying: machine.isPlaying)
         player?.syncCastStatus(position: target, duration: machine.duration,
@@ -291,10 +294,10 @@ enum CastService {
         let state = status.playerState
         let playing = state == .playing
         let receiverPosition = CastPosition.clamped(
-            status.currentTime.isFinite ? status.currentTime : machine.handoffPosition,
-            duration: status.streamDuration)
+            status.streamPosition.isFinite ? status.streamPosition : machine.handoffPosition,
+            duration: status.mediaInformation?.streamDuration ?? 0)
         machine.confirmLoad(position: receiverPosition,
-                            duration: status.streamDuration,
+                            duration: status.mediaInformation?.streamDuration ?? 0,
                             isPlaying: playing)
         if player.currentArticle?.id == article.id {
             // Same episode: its item is still loaded locally, paused
@@ -334,16 +337,16 @@ enum CastService {
                 }
                 silentPolls = 0
                 if status.playerState == .idle, machine.isPlaying {
-                    machine.updateStatus(position: status.currentTime,
-                                         duration: status.streamDuration,
+                    machine.updateStatus(position: status.streamPosition,
+                                         duration: status.mediaInformation?.streamDuration ?? 0,
                                          isPlaying: false)
                     finishCastAfterReceiverEnded(
                         "Casting stopped on \(deviceName ?? "Cast device"). \(spokenTitle()) is paused on this device at \(AudioPlayer.formatTime(machine.recoverPosition)).")
                     return
                 }
                 machine.updateStatus(
-                    position: status.currentTime,
-                    duration: status.streamDuration,
+                    position: status.streamPosition,
+                    duration: status.mediaInformation?.streamDuration ?? 0,
                     isPlaying: status.playerState == .playing)
                 player?.syncCastStatus(position: machine.position,
                                        duration: machine.duration,
@@ -476,7 +479,7 @@ final class CastSessionListener: NSObject, GCKSessionManagerListener {
         Task { @MainActor in CastService.castCurrentMedia(to: session) }
     }
 
-    func sessionManager(_ sessionManager: GCKSessionManager, didResume session: GCKCastSession) {
+    func sessionManager(_ sessionManager: GCKSessionManager, didResumeCastSession session: GCKCastSession) {
         Task { @MainActor in
             if CastService.isCasting {
                 Announcer.announce("Casting resumed on \(session.device.friendlyName ?? "Cast device").")

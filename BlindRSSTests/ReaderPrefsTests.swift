@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: MIT
 
 import XCTest
-@testable import BlindRSS
 
 /// Issue #14 (persisted article sorting) and issue #13 (target
 /// language automatic translation): the pure sorting order, its
