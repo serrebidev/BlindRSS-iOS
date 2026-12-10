@@ -28,8 +28,14 @@ enum PodcastService {
     }
 
     static func fetchChapters(urlString: String) async -> [ParsedChapter] {
-        guard let url = URL(string: urlString),
-              let (data, _) = try? await URLSession.shared.data(from: url) else { return [] }
+        // Cookie-free direct fetch from the chapter document's own
+        // host (finding 1): no stored cookies or credentials ride
+        // along, and no other host receives the URL.
+        guard PodcastArchive.isDirectlyFetchableURL(urlString), let url = URL(string: urlString) else { return [] }
+        var request = URLRequest(url: url)
+        request.httpShouldHandleCookies = false
+        request.timeoutInterval = 12
+        guard let (data, _) = try? await URLSession.shared.data(for: request) else { return [] }
         return (try? parseChaptersJSON(data: data)) ?? []
     }
 
@@ -142,15 +148,23 @@ enum PodcastService {
     }
 
     /// Oldest usable Wayback snapshot URL for a feed, if one exists.
+    /// Same disclosure gate as podcast archive recovery (finding 1):
+    /// the feed URL is sent to archive.org, so private or tokenised
+    /// URLs are refused, transport is the cookie-free archive session,
+    /// and a returned snapshot URL outside the archive.org family is
+    /// rejected.
     static func waybackSnapshotURL(forFeed feedURL: String) async -> URL? {
+        guard PodcastArchive.isUsableFeedURL(feedURL) else { return nil }
         var components = URLComponents(string: "https://archive.org/wayback/available")
         components?.queryItems = [URLQueryItem(name: "url", value: feedURL)]
         guard let url = components?.url,
-              let (data, _) = try? await URLSession.shared.data(from: url),
+              let (data, _) = try? await PodcastArchive.archiveSession.data(for: PodcastArchive.archiveRequest(url: url)),
               let decoded = try? JSONDecoder().decode(ArchiveAvailability.self, from: data),
               let snapshot = decoded.archived_snapshots?.closest,
-              let raw = snapshot.url else { return nil }
-        return URL(string: raw)
+              let raw = snapshot.url,
+              let snapshotURL = URL(string: raw),
+              let host = snapshotURL.host, PodcastArchive.isArchiveHost(host) else { return nil }
+        return snapshotURL
     }
 
     /// Resume rule from desktop config: resume_back_ms 10000,

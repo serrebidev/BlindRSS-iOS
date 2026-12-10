@@ -281,7 +281,10 @@ struct ContentView: View {
         // explicit chapter source exists; they then appear in the
         // player's existing chapter controls.
         player.embeddedChapterLoader = { article in
-            Task { await autoRefresher.ensureEmbeddedChapters(article: article, in: context) }
+            // Playback-time chapter loading (finding 4): deferred
+            // explicit chapter URLs (recovered merges) load here on
+            // first play; embedded chapters load as before.
+            Task { await autoRefresher.ensureChaptersAtPlayback(article: article, in: context) }
         }
         // Fetch only the queued articles. This used to be an @Query of the
         // whole library on the root view, so every article change anywhere

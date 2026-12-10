@@ -521,7 +521,13 @@ enum EmbeddedChapters {
     /// the prefix locates it, the moov box alone for MP4. Never a full
     /// download. Chapter-free or unsupported media yields [].
     static func fetchEmbeddedChapters(mediaURL: String, mediaType: String?) async -> [ParsedChapter] {
-        guard PodcastArchive.isUsableFeedURL(mediaURL), let url = URL(string: mediaURL) else { return [] }
+        // Direct fetch from the media's own host (finding 1): the
+        // strict archive-disclosure gate would block signed enclosure
+        // URLs, which are meant for that host. Range requests carry no
+        // cookies (httpShouldHandleCookies is false in rangeRequest)
+        // and no credentials, so a redirect carries only the Range
+        // header to the redirect target.
+        guard PodcastArchive.isDirectlyFetchableURL(mediaURL), let url = URL(string: mediaURL) else { return [] }
         if isMP3Media(mediaURL: mediaURL, mediaType: mediaType) {
             let header = await PodcastArchive.dataPrefix(
                 request: rangeRequest(url: url, byteRange: "bytes=0-9"),

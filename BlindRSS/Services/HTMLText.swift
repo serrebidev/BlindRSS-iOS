@@ -1675,6 +1675,10 @@ enum FetchFallbacks {
     }
 
     static func waybackLookupURL(_ url: String) -> URL? {
+        // Finding 1: the looked-up URL is disclosed to archive.org, so
+        // private or tokenised article/feed URLs fail closed here and
+        // the full-text fallback simply moves on without this source.
+        guard PodcastArchive.isUsableFeedURL(url) else { return nil }
         var parts = URLComponents(string: "https://archive.org/wayback/available")
         parts?.queryItems = [URLQueryItem(name: "url", value: url)]
         return parts?.url
@@ -1690,7 +1694,11 @@ enum FetchFallbacks {
         if let match = snap.range(of: "/web/[0-9]{4,14}/", options: .regularExpression) {
             raw = snap.replacingCharacters(in: match, with: String(snap[match].dropLast()) + "id_/")
         }
-        return [raw, snap].compactMap(URL.init(string:)).reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
+        // Finding 1: only archive.org-family snapshot URLs are ever
+        // fetched from this lookup answer; anything else is dropped.
+        return [raw, snap].compactMap(URL.init(string:))
+            .filter { url in url.host.map(PodcastArchive.isArchiveHost) == true }
+            .reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
     }
 }
 

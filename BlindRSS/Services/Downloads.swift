@@ -239,6 +239,9 @@ enum FullTextService {
         func body(_ target: URL?, accept: String = "text/html,application/xhtml+xml") async -> String? {
             guard let target, !deadline.isExpired else { return nil }
             var request = URLRequest(url: target)
+            // Fallback fetches (finding 1): never carry stored cookies
+            // to fallback or archive hosts.
+            request.httpShouldHandleCookies = false
             request.timeoutInterval = min(30, deadline.remaining())
             request.setValue(accept, forHTTPHeaderField: "Accept")
             guard let (data, response) = try? await URLSession.shared.data(for: request),

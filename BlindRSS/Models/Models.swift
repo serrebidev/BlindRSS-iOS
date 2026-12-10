@@ -574,10 +574,20 @@ final class DeletedArticle {
 struct DeletionTombstoneIndex {
     private let articleIDs: Set<String>
     private let urls: Set<String>
+    /// Canonical enclosure keys (finding 5). `DeletedArticle.mediaURL`
+    /// already stores the enclosure for soft tombstones, and is
+    /// stripped on permanent deletion, so purged rows simply never
+    /// match by media; matching happens only when a media URL is present.
+    private let mediaKeys: Set<String>
 
     init(rows: [DeletedArticle] = []) {
         articleIDs = Set(rows.map(\.articleID))
         urls = Set(rows.compactMap { Self.normalizedURL($0.url ?? "") })
+        mediaKeys = Set(rows.compactMap { row -> String? in
+            guard let media = row.mediaURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !media.isEmpty else { return nil }
+            return PodcastArchive.canonicalURL(media, media: true)
+        })
     }
 
     /// Exact link matching apart from surrounding whitespace. Case,
@@ -616,6 +626,20 @@ struct DeletionTombstoneIndex {
     func suppressesURL(_ raw: String, ambiguous: Set<String> = []) -> Bool {
         guard let url = Self.normalizedURL(raw), !ambiguous.contains(url) else { return false }
         return urls.contains(url)
+    }
+
+    /// Enclosure match, for a deleted episode whose GUID and page link
+    /// both changed but whose media URL stayed the same (finding 5).
+    /// Canonical comparison drops volatile signing parameters, so a
+    /// re-signed enclosure still matches. Callers gate this to
+    /// recovered merges and skip keys shared by several batch entries
+    /// (`ambiguousMedia`), mirroring the link rule above.
+    func suppressesMedia(_ raw: String?, ambiguousMedia: Set<String> = []) -> Bool {
+        guard let raw,
+              let media = Self.normalizedURL(raw) else { return false }
+        let key = PodcastArchive.canonicalURL(media, media: true)
+        guard !ambiguousMedia.contains(key) else { return false }
+        return mediaKeys.contains(key)
     }
 }
 

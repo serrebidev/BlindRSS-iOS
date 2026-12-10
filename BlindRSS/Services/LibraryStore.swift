@@ -644,6 +644,13 @@ final class LibraryStore {
         }
         let ambiguousURLs = DeletionTombstoneIndex.ambiguousURLs(
             entries.map { (id: "\(feed.id):\($0.guid)", url: $0.link) })
+        // Finding 5: enclosures shared by several batch entries do not
+        // identify one deleted episode, so they never suppress by media.
+        let ambiguousMedia: Set<String> = recovered ? PodcastArchive.ambiguousMediaKeys(
+            entries.map { (id: "\(feed.id):\($0.guid)", mediaURL: $0.mediaURL) }) : []
+        // Finding 4: explicit chapter fetches are collected here and run
+        // bounded after the loop instead of one task per entry.
+        var chapterJobs: [(articleID: String, chapterURL: String)] = []
         // One dictionary build replaces a linear scan per entry: a feed
         // with 2,000 stored articles and 100 new entries used to do
         // 200,000 string comparisons per refresh.
@@ -660,6 +667,13 @@ final class LibraryStore {
             let articleID = "\(feed.id):\(entry.guid)"
             if tombstones.suppressesID(articleID: articleID, alternateID: entry.guid) { continue }
             if let existing = existingByID[articleID] {
+                // Finding 2: recovered merges never update a live
+                // article. A stale snapshot would otherwise overwrite
+                // the current title, content, date, author, and media
+                // with archived values. Skipping is safer than
+                // fill-only-empty, so live rows stay exactly as the
+                // current feed left them.
+                if recovered { continue }
                 // Write only fields that changed. Unconditional writes
                 // dirtied every stored article on every refresh, so each
                 // refresh re-saved them all and re-rendered every row.
@@ -680,6 +694,11 @@ final class LibraryStore {
                 // Only re-adds are blocked: a live article sharing the
                 // link keeps updating above.
                 if tombstones.suppressesURL(entry.link, ambiguous: ambiguousURLs) { continue }
+                // Finding 5: in recovered merges a deleted episode also
+                // stays deleted when GUID and link both changed but the
+                // enclosure is the same. Scoped to recovered merges so
+                // ordinary refresh behaviour is unchanged.
+                if recovered, tombstones.suppressesMedia(entry.mediaURL, ambiguousMedia: ambiguousMedia) { continue }
                 // Recovered overlap (#8): the same episode under a
                 // changed GUID is already in the library.
                 if recovered, !PodcastArchive.identityKeys(for: entry).isDisjoint(with: recoveredExistingKeys) { continue }
@@ -722,9 +741,19 @@ final class LibraryStore {
                     suppressedByRule: !ruleAllowsNotification,
                     suppressedByTombstone: false))
                 if let chapterURL = entry.chapterURL {
-                    Task { await self.loadChapters(articleID: articleID, chapterURL: chapterURL, in: context) }
+                    chapterJobs.append((articleID: articleID, chapterURL: chapterURL))
                 }
             }
+        }
+        // Finding 4: bounded chapter fetching. Recovered merges fetch
+        // none now (the chapter URL is stored and loads at playback via
+        // ensureChaptersAtPlayback); ordinary merges fetch at most
+        // maxChapterFetchesPerMerge, sequentially in one task, instead
+        // of one concurrent task per recovered entry.
+        let jobsToRun = PodcastArchive.chapterFetchesToRun(recovered: recovered, requested: chapterJobs.count)
+        if jobsToRun > 0 {
+            let boundedJobs = Array(chapterJobs.prefix(jobsToRun))
+            Task { await self.runChapterJobs(boundedJobs, in: context) }
         }
         return (added, notifiable, candidates)
     }
@@ -744,6 +773,28 @@ final class LibraryStore {
         if !pending.isEmpty {
             Announcer.announce("Auto-downloaded \(pending.count) episodes from \(feed.title).")
         }
+    }
+
+    /// Runs bounded chapter jobs sequentially (finding 4): one task,
+    /// one fetch at a time, so a merge can never fan out into hundreds
+    /// of concurrent chapter downloads.
+    private func runChapterJobs(_ jobs: [(articleID: String, chapterURL: String)], in context: ModelContext) async {
+        for job in jobs {
+            await loadChapters(articleID: job.articleID, chapterURL: job.chapterURL, in: context)
+        }
+    }
+
+    /// Chapter loading at playback (finding 4): explicit Podcasting 2.0
+    /// chapter URLs deferred by recovered merges load here, on first
+    /// play; articles without one fall through to the embedded-chapter
+    /// read. Already-loaded chapters are never refetched.
+    func ensureChaptersAtPlayback(article: Article, in context: ModelContext) async {
+        guard article.chapters.isEmpty else { return }
+        if let chapterURL = article.chapterURL, !chapterURL.isEmpty {
+            await loadChapters(articleID: article.id, chapterURL: chapterURL, in: context)
+            return
+        }
+        _ = await ensureEmbeddedChapters(article: article, in: context)
     }
 
     /// Downloads a Podcasting 2.0 chapters document into Chapter rows.
@@ -772,18 +823,25 @@ final class LibraryStore {
     /// GUID/enclosure/page/title+date, and recovered episodes merge
     /// into the ordinary feed read and quiet. Archive fetches are
     /// cookie-free (PodcastArchive.archiveSession) even for hosted
-    /// feeds, whose credentials are never sent to web.archive.org.
-    /// A failed scan records its error in the status side-store and
-    /// leaves the library untouched.
+    /// feeds, and the feed URL itself is only disclosed to
+    /// web.archive.org when it passes the fail-closed public-URL gate
+    /// (finding 1); private or tokenised URLs are refused, spoken, and
+    /// never sent. A failed scan records its error in the status
+    /// side-store and leaves the library untouched.
     @discardableResult
     func recoverArchive(feed: Feed, in context: ModelContext, announceResult: Bool = true) async -> Int {
         let feedTitle = feed.title
+        // Finding 1, fail closed for automatic and manual runs alike:
+        // recovery sends the full feed URL to web.archive.org, so a
+        // private, local, credentialed, or tokenised feed URL is
+        // refused with a spoken explanation instead of disclosed. A
+        // manual run cannot override this: it would leak the same way.
         guard PodcastArchive.isUsableFeedURL(feed.url) else {
+            let message = "This feed URL looks private or tokenised, so it was not sent to the web archive."
             PodcastArchiveStatusStore.recordRun(feedID: feed.id, recovered: 0, snapshotsScanned: 0,
-                                                snapshotsFound: 0,
-                                                error: "This feed has no usable feed URL.")
+                                                snapshotsFound: 0, error: message)
             if announceResult {
-                Announcer.announce("Archive recovery is not available for \(feedTitle) because its feed URL is missing.")
+                Announcer.announce("Archive recovery is not available for \(feedTitle). \(message)")
             }
             return 0
         }
@@ -794,9 +852,21 @@ final class LibraryStore {
         var snapshotsScanned = 0
         var collected: [ParsedEntry] = []
         var discoveredLineage: [String] = []
-        for feedURL in knownURLs {
+        // Finding 3: snapshots loaded by earlier runs are remembered in
+        // the side-store and excluded from this selection, so repeat
+        // runs advance through the full history.
+        var alreadyScanned = PodcastArchiveStatusStore.scannedSnapshotKeys(feedID: feed.id)
+        var newlyScanned: [String] = []
+        for (index, feedURL) in knownURLs.enumerated() {
             guard budget > 0 else { break }
-            guard let cdx = await PodcastArchive.fetchCDX(feedURL: feedURL, maxSnapshots: budget) else { continue }
+            // Finding 3: per-URL budget share, so the current URL cannot
+            // consume the whole run budget and later lineage URLs still
+            // get slots this run.
+            let remainingURLs = knownURLs.count - index
+            let share = min(budget, PodcastArchive.budgetShare(remainingBudget: budget, remainingURLs: remainingURLs))
+            guard share > 0,
+                  let cdx = await PodcastArchive.fetchCDX(feedURL: feedURL, maxSnapshots: share,
+                                                          alreadyScanned: alreadyScanned) else { continue }
             snapshotsFound += cdx.totalFound
             for snapshot in cdx.snapshots {
                 guard budget > 0 else { break }
@@ -804,6 +874,9 @@ final class LibraryStore {
                 guard let data = await PodcastArchive.fetchSnapshotData(
                     timestamp: snapshot.timestamp, originalURL: snapshot.originalURL) else { continue }
                 snapshotsScanned += 1
+                let key = PodcastArchive.snapshotKey(snapshot)
+                newlyScanned.append(key)
+                alreadyScanned.insert(key)
                 discoveredLineage += PodcastArchive.lineageURLs(
                     inFeedData: data, baseURL: snapshot.originalURL)
                 let sourceURL = URL(string: snapshot.originalURL) ?? URL(string: feedURL)
@@ -812,6 +885,9 @@ final class LibraryStore {
                     collected.append(entry)
                 }
             }
+        }
+        if !newlyScanned.isEmpty {
+            PodcastArchiveStatusStore.recordScannedSnapshots(newlyScanned, feedID: feed.id)
         }
         if !discoveredLineage.isEmpty {
             PodcastArchiveStatusStore.recordKnownURLs([feed.url] + discoveredLineage, feedID: feed.id)
