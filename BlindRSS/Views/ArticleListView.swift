@@ -160,8 +160,18 @@ struct ArticleListView: View {
             .filter { $0 != .summarize || offersAppleIntelligence }
         Group {
             if articles.isEmpty {
-                ContentUnavailableView("No Articles", systemImage: "doc.text",
-                                       description: Text("Pull to refresh, or choose another view."))
+                VStack(spacing: 12) {
+                    ContentUnavailableView("No Articles", systemImage: "doc.text",
+                                           description: Text("Pull to refresh, or choose another view."))
+                    // Hosted paging (#7, audit 3298 finding 5): an
+                    // empty filtered view (e.g. Unread with every
+                    // held article already read) must still offer
+                    // Load Older, so the row lives here too, not
+                    // only at the end of a non-empty list.
+                    if savedSearch == nil, categoryName == nil, selection != .errors {
+                        HostedLoadOlderRow(feed: feed, viewName: selection.rawValue)
+                    }
+                }
             } else {
                 // Rows are tagged, not buttons, so the list selection
                 // pushes the reader on iPhone.

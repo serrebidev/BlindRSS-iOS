@@ -759,11 +759,15 @@ final class HostedSync {
         }
         // Seed the view's Load Older offset (#7) where this sync
         // stopped, so the first older page continues instead of
-        // re-fetching the newest 2,000.
+        // re-fetching the newest 2,000. A deeper offset the user
+        // already paged to is preserved (audit 3298 finding 2):
+        // sync only ever advances the saved position, never pulls
+        // it back to where this sync stopped.
+        let allKey = HostedPagingStore.viewKey(kind: .miniflux, view: "all")
         HostedPagingStore.save(
-            HostedPagingState(offset: fetched, continuation: nil,
-                              exhausted: fetched < maxEntries, seeded: true),
-            forKey: HostedPagingStore.viewKey(kind: .miniflux, view: "all"))
+            Self.minifluxSyncSeed(existing: HostedPagingStore.state(forKey: allKey),
+                                  fetched: fetched, maxEntries: maxEntries),
+            forKey: allKey)
         announce("Miniflux sync complete. \(added) new articles from \(feeds.count) feeds.")
         return added
     }
@@ -837,11 +841,17 @@ final class HostedSync {
         let batch = items.items ?? []
         // Seed this feed's Load Older continuation (#7) from the
         // first page, so older paging continues where sync stopped.
-        let continuation = items.continuation.flatMap { $0.isEmpty ? nil : $0 }
-        HostedPagingStore.save(
-            HostedPagingState(offset: 0, continuation: continuation,
-                              exhausted: continuation == nil, seeded: true),
-            forKey: HostedPagingStore.feedKey(kind: config.kind, feedID: feed.id))
+        // Only when unseeded: a feed already paged deeper keeps its
+        // continuation (audit 3298 finding 2) instead of restarting
+        // from the first page on every sync.
+        let feedPagingKey = HostedPagingStore.feedKey(kind: config.kind, feedID: feed.id)
+        if !HostedPagingStore.state(forKey: feedPagingKey).seeded {
+            let continuation = items.continuation.flatMap { $0.isEmpty ? nil : $0 }
+            HostedPagingStore.save(
+                HostedPagingState(offset: 0, continuation: continuation,
+                                  exhausted: continuation == nil, seeded: true),
+                forKey: feedPagingKey)
+        }
         var feedsByID = [feed.id: feed]
         var knownByFeedID: [String: [String: Article]] = [:]
         return insertGReaderBatch(batch, config: config, fixedFeed: feed,
@@ -943,6 +953,34 @@ final class HostedSync {
         return article
     }
 
+    /// The "all" view state after a Miniflux sync (audit 3298
+    /// finding 2): never moves the saved offset backwards, so a
+    /// user who paged deeper than this sync reached keeps that
+    /// progress; exhausted stays set once set, and a sync that
+    /// reached the server's end marks the (possibly deeper)
+    /// position exhausted.
+    nonisolated static func minifluxSyncSeed(existing: HostedPagingState,
+                                             fetched: Int, maxEntries: Int) -> HostedPagingState {
+        let offset = max(existing.seeded ? existing.offset : 0, fetched)
+        let exhausted = existing.exhausted
+            || (existing.seeded && fetched < maxEntries && offset >= fetched)
+            || (!existing.seeded && fetched < maxEntries)
+        return HostedPagingState(offset: offset, continuation: nil,
+                                 exhausted: exhausted, seeded: true)
+    }
+
+    /// Strict percent-encoding for a single query *value* (audit
+    /// 3298 finding 4): everything outside the unreserved set is
+    /// escaped, so `&`, `=`, `+`, `%`, and friends inside a
+    /// continuation token survive the round trip instead of
+    /// truncating or corrupting it. `.urlQueryAllowed` leaves
+    /// exactly those characters bare.
+    nonisolated static func strictQueryValue(_ value: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+    }
+
     // MARK: Load older articles (#7)
 
     /// One bounded page of older articles for the selected hosted
@@ -976,12 +1014,20 @@ final class HostedSync {
             // Nothing recorded where sync stopped (an account saved
             // before paging existed): start after the articles this
             // device already holds. Any overlap with the server page
-            // deduplicates by stable id below.
+            // deduplicates by stable id below. Filtered account
+            // views (unread/read/favorites) are the exception
+            // (audit 3298 finding 1): seeding them from the count
+            // of ALL held articles put the first page past the end
+            // of the filtered server list, permanently marking the
+            // view exhausted. They seed at 0 and deduplication
+            // drops the overlap.
             if let feed {
                 state.offset = feed.articles.count
-            } else {
+            } else if view == "all" {
                 let all = (try? context.fetch(FetchDescriptor<Article>())) ?? []
                 state.offset = all.filter { $0.id.hasPrefix("miniflux:") }.count
+            } else {
+                state.offset = 0
             }
             state.seeded = true
         }
@@ -1030,8 +1076,11 @@ final class HostedSync {
         }
         state.offset += page.entries.count
         if page.entries.count < pageSize { state.exhausted = true }
-        HostedPagingStore.save(state, forKey: key)
+        // Articles land before paging state advances (audit 3298
+        // finding 3): if this save throws, the offset stays put
+        // and the next tap retries the same page.
         try context.save()
+        HostedPagingStore.save(state, forKey: key)
         return HostedLoadOlderResult(added: added, fetched: page.entries.count,
                                      hasMore: !state.exhausted)
     }
@@ -1064,9 +1113,9 @@ final class HostedSync {
         }
         let encoded = streamID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? streamID
         var path = "/reader/api/0/stream/contents/\(encoded)?n=\(pageSize)&output=json"
-        if let continuation = state.continuation, !continuation.isEmpty {
-            let token = continuation.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? continuation
-            path += "&c=\(token)"
+        let sentContinuation = state.continuation.flatMap { $0.isEmpty ? nil : $0 }
+        if let sentContinuation {
+            path += "&c=\(Self.strictQueryValue(sentContinuation))"
         }
         let items: GRItems = try await request(config: config, path: path, decode: GRItems.self)
         let batch = items.items ?? []
@@ -1078,9 +1127,16 @@ final class HostedSync {
                                        in: context)
         let continuation = items.continuation.flatMap { $0.isEmpty ? nil : $0 }
         state.continuation = continuation
-        if batch.isEmpty || continuation == nil { state.exhausted = true }
-        HostedPagingStore.save(state, forKey: key)
+        // An unchanged non-empty continuation (audit 3298 finding
+        // 4) would repeat the same page forever, one tap at a
+        // time: treat it as the end of the stream. The items it
+        // arrived with are already merged above.
+        if batch.isEmpty || continuation == nil || continuation == sentContinuation {
+            state.exhausted = true
+        }
+        // Articles land before paging state advances (finding 3).
         try context.save()
+        HostedPagingStore.save(state, forKey: key)
         return HostedLoadOlderResult(added: added, fetched: batch.count,
                                      hasMore: !state.exhausted)
     }

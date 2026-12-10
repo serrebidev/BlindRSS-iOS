@@ -23,6 +23,14 @@ struct HostedLoadOlderRow: View {
     @State private var isLoading = false
     @State private var hasMore = true
     @State private var message: String?
+    /// Stable VoiceOver focus identity for this row (audit 3298
+    /// finding 5): the same key follows the button through its
+    /// loading state and onto the "No more articles" text when the
+    /// stream ends, so focus is handed to the replacement element
+    /// instead of being lost with the disabled button.
+    @AccessibilityFocusState private var rowFocused: String?
+
+    private static let rowFocusKey = "hosted-load-older-row"
 
     private var applicable: Bool {
         guard viewName != "errors", let config else { return false }
@@ -45,10 +53,14 @@ struct HostedLoadOlderRow: View {
                             loadOlder()
                         }
                         .disabled(isLoading)
+                        .id(Self.rowFocusKey)
+                        .accessibilityFocused($rowFocused, equals: Self.rowFocusKey)
                         .accessibilityLabel(isLoading ? "Loading older articles" : "Load older articles")
                         .accessibilityHint("Fetches the next page of older articles from \(config?.kind.title ?? "your hosted account").")
                     } else {
                         Text("No more articles")
+                            .id(Self.rowFocusKey)
+                            .accessibilityFocused($rowFocused, equals: Self.rowFocusKey)
                             .accessibilityLabel("No more articles")
                     }
                     if isLoading {
@@ -69,6 +81,13 @@ struct HostedLoadOlderRow: View {
             if let scopeKey {
                 hasMore = !HostedPagingStore.state(forKey: scopeKey).exhausted
             }
+        }
+        // When a load finishes, put focus back on this row: the
+        // button again, or the "No more articles" text that
+        // replaced it (same focus key, so VoiceOver resumes here
+        // instead of at the top of the list).
+        .onChange(of: isLoading) { _, loading in
+            if !loading { rowFocused = Self.rowFocusKey }
         }
     }
 

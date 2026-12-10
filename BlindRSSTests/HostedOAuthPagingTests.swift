@@ -456,4 +456,142 @@ final class HostedOAuthPagingTests: XCTestCase {
         XCTAssertEqual(state.continuation, "xyz")
         XCTAssertFalse(state.exhausted)
     }
+
+    // MARK: Audit 3298 findings 1-4
+
+    /// Finding 1: filtered Miniflux views seed at 0, never at the
+    /// count of ALL held articles (which exhausted them at once).
+    @MainActor
+    func testMinifluxFilteredViewsSeedAtZero() async throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        _ = makeMinifluxFeed(context, ids: [1, 2, 3, 4, 5])
+        try context.save()
+        var offsets: [String: String] = [:]
+        FakeProviderProtocol.handler = { request, _ in
+            let items = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let offset = items.first(where: { $0.name == "offset" })?.value ?? ""
+            if items.contains(where: { $0.name == "starred" }) {
+                offsets["favorites"] = offset
+            } else if let status = items.first(where: { $0.name == "status" })?.value {
+                offsets[status] = offset
+            } else {
+                offsets["all"] = offset
+            }
+            let page = #"{"entries":[\#(self.mfEntryJSON(9))]}"#
+            return (200, Data(page.utf8))
+        }
+        let config = HostedConfig(kind: .miniflux, baseURL: "https://rss.example.com",
+                                  username: "", token: "tok")
+        for view in ["favorites", "unread", "read"] {
+            let result = try await fakeHostedSync().loadOlder(config: config, feed: nil, view: view, in: context)
+            XCTAssertEqual(result.fetched, 1)
+        }
+        XCTAssertEqual(offsets["favorites"], "0")
+        XCTAssertEqual(offsets["unread"], "0")
+        XCTAssertEqual(offsets["read"], "0")
+        // Each filtered view advanced only by its own page.
+        for view in ["favorites", "unread", "read"] {
+            let state = HostedPagingStore.state(
+                forKey: HostedPagingStore.viewKey(kind: .miniflux, view: view))
+            XCTAssertEqual(state.offset, 1, view)
+            XCTAssertTrue(state.seeded, view)
+        }
+    }
+
+    /// Finding 2 (Miniflux): a sync never pulls the saved "all"
+    /// offset back over progress the user already paged to.
+    func testMinifluxSyncSeedPreservesDeeperOffset() {
+        let unseeded = HostedSync.minifluxSyncSeed(existing: HostedPagingState(),
+                                                   fetched: 2000, maxEntries: 2000)
+        XCTAssertEqual(unseeded.offset, 2000)
+        XCTAssertFalse(unseeded.exhausted)
+        XCTAssertTrue(unseeded.seeded)
+
+        let deep = HostedPagingState(offset: 2500, continuation: nil, exhausted: false, seeded: true)
+        let preserved = HostedSync.minifluxSyncSeed(existing: deep, fetched: 2000, maxEntries: 2000)
+        XCTAssertEqual(preserved.offset, 2500, "deeper paging progress survives a sync")
+        XCTAssertFalse(preserved.exhausted)
+
+        let shallow = HostedSync.minifluxSyncSeed(
+            existing: HostedPagingState(offset: 100, continuation: nil, exhausted: false, seeded: true),
+            fetched: 2000, maxEntries: 2000)
+        XCTAssertEqual(shallow.offset, 2000, "a sync that reached further still advances the seed")
+
+        let done = HostedSync.minifluxSyncSeed(existing: deep, fetched: 50, maxEntries: 2000)
+        XCTAssertTrue(done.exhausted, "a sync that reached the server end exhausts even a deeper offset")
+        XCTAssertEqual(done.offset, 2500)
+    }
+
+    /// Finding 2 (Google Reader): sync does not overwrite a feed
+    /// continuation the user already paged past the first page.
+    @MainActor
+    func testGReaderSyncPreservesDeeperContinuation() async throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let feedID = "greader:theOldReader:feed/https://x.example/feed"
+        let feed = Feed(id: feedID, url: "https://x.example/feed", title: "F")
+        context.insert(feed)
+        try context.save()
+        let key = HostedPagingStore.feedKey(kind: .theOldReader, feedID: feedID)
+        HostedPagingStore.save(HostedPagingState(offset: 0, continuation: "deep-token",
+                                                 exhausted: false, seeded: true), forKey: key)
+        FakeProviderProtocol.handler = { request, _ in
+            let path = request.url?.path ?? ""
+            if path == "/reader/api/0/subscription/list" {
+                return (200, Data(#"{"subscriptions":[{"id":"feed/https://x.example/feed","title":"F","url":"https://x.example/feed","categories":[]}]}"#.utf8))
+            }
+            let page = #"{"items":[\#(self.grItemJSON("1"))],"continuation":"first-page-token"}"#
+            return (200, Data(page.utf8))
+        }
+        let config = HostedConfig(kind: .theOldReader, baseURL: "https://theoldreader.com",
+                                  username: "", token: "tok")
+        _ = try await fakeHostedSync().sync(config: config, in: context, pushChanges: false)
+        let state = HostedPagingStore.state(forKey: key)
+        XCTAssertEqual(state.continuation, "deep-token", "sync must not restart paging from page one")
+        XCTAssertFalse(state.exhausted)
+    }
+
+    /// Finding 4: special characters in a continuation token are
+    /// strictly percent-encoded, and a provider repeating the same
+    /// non-empty continuation ends the stream instead of looping.
+    func testStrictQueryValueEscapesSeparators() {
+        XCTAssertEqual(HostedSync.strictQueryValue("a&b=c+d%"), "a%26b%3Dc%2Bd%25")
+        XCTAssertEqual(HostedSync.strictQueryValue("plain-._~1"), "plain-._~1")
+    }
+
+    @MainActor
+    func testGReaderRepeatedContinuationEndsStream() async throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let feedID = "greader:inoreader:feed/https://x.example/feed"
+        let feed = Feed(id: feedID, url: "https://x.example/feed", title: "F")
+        context.insert(feed)
+        try context.save()
+        let key = HostedPagingStore.feedKey(kind: .inoreader, feedID: feedID)
+        let token = "a&b=c+d"
+        HostedPagingStore.save(HostedPagingState(offset: 0, continuation: token,
+                                                 exhausted: false, seeded: true), forKey: key)
+        FakeProviderProtocol.handler = { request, _ in
+            let page = #"{"items":[\#(self.grItemJSON("2"))],"continuation":"a&b=c+d"}"#
+            return (200, Data(page.utf8))
+        }
+        let config = HostedConfig(kind: .inoreader, baseURL: "https://www.inoreader.com",
+                                  username: "", token: "tok")
+        let result = try await fakeHostedSync().loadOlder(config: config, feed: feed, in: context)
+        XCTAssertEqual(result.added, 1, "the repeated page's items still land")
+        XCTAssertFalse(result.hasMore, "an unchanged continuation is exhausted, not a loop")
+        let requestURL = try XCTUnwrap(FakeProviderProtocol.recorded.last?.request.url)
+        XCTAssertTrue(requestURL.absoluteString.contains("c=a%26b%3Dc%2Bd"),
+                      "token must travel strictly encoded: \(requestURL.absoluteString)")
+        let decoded = URLComponents(url: requestURL, resolvingAgainstBaseURL: false)?
+            .queryItems?.first(where: { $0.name == "c" })?.value
+        XCTAssertEqual(decoded, token)
+        let state = HostedPagingStore.state(forKey: key)
+        XCTAssertTrue(state.exhausted)
+        let callsBefore = FakeProviderProtocol.recorded.count
+        let again = try await fakeHostedSync().loadOlder(config: config, feed: feed, in: context)
+        XCTAssertEqual(again.fetched, 0)
+        XCTAssertEqual(FakeProviderProtocol.recorded.count, callsBefore, "exhausted state makes no request")
+    }
 }
