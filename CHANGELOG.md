@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.32
+
+- Hosted accounts stay in step both ways. Reading, marking unread, mark-all-read, favorites and opening an article now send the change to Miniflux, Inoreader, The Old Reader or BazQux in the background, and anything the server did not accept is kept and retried at the start of every sync instead of being lost. Refresh also brings server read and favorite changes back field by field, without overwriting a change you made here that is still waiting to go up.
+- The Old Reader and BazQux can be signed in with your email and password. The password is exchanged once for a sign-in token and never stored, and a rejected sign-in keeps the account that was already working. Pasted tokens and Miniflux setups are unchanged; Inoreader OAuth sign-in is still to come.
+- Hosted sign-in tokens live in the Keychain on this device only, not in app settings. Inoreader, The Old Reader and BazQux are pinned to their official secure addresses, so one service's token can never be sent to another, and a self-hosted Miniflux must use a secure connection with no password embedded in its address. Saving an account checks it works before replacing the old one.
+- Full-text recovery is tighter: embedded passwords are stripped from article addresses before any recovery service sees them, intranet and local names are refused however they are spelled, Miniflux, Wayback and podcast-tag lookups share the same 90-second budget as the rest of full text, and a large bot-check page is recognised as a gate instead of being read as an article.
+- Verification note: this release's app build and unit tests, including fake-provider sync and sign-in tests, run in the release pipeline. A real-account sync pass and VoiceOver on a real device have not yet been verified.
+
 ## 0.1.31
 
 - Full text finds the whole story more often. Articles whose body is published as JSON-LD, pages with no paragraph markup, and sites covered by the bundled fivefilters rules now extract properly instead of coming back empty or partial.
