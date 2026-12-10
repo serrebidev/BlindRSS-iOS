@@ -139,11 +139,7 @@ struct ContentView: View {
             Announcer.announce("That article is no longer in BlindRSS.")
             return
         }
-        if !article.isRead {
-            article.isRead = true
-            article.openedAt = Date()
-            try? context.save()
-        }
+        autoRefresher.markOpenedRead(article, in: context)
         requestedArticle = article
     }
 
@@ -269,8 +265,7 @@ struct ContentView: View {
             try? context.save()
         }
         player.onArticleFinished = { article in
-            article.isRead = true
-            try? context.save()
+            autoRefresher.markOpenedRead(article, in: context)
         }
         // Fetch only the queued articles. This used to be an @Query of the
         // whole library on the root view, so every article change anywhere

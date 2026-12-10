@@ -489,7 +489,7 @@ struct ProviderSettingsView: View {
                             // must not overwrite a previously working
                             // account, so the candidate syncs first and is
                             // only committed once the provider accepts it.
-                            let added = try await hosted.sync(config: candidate, in: context)
+                            let added = try await hosted.sync(config: candidate, in: context, pushChanges: false)
                             if candidate.save() {
                                 token = candidate.token; password = ""
                                 statusMessage = "Sync complete. \(added) new articles."

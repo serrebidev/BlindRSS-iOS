@@ -10,8 +10,11 @@ import SwiftData
 /// its own REST API; Inoreader, The Old Reader, and BazQux all speak the
 /// Google Reader API, so one client covers those three.
 /// Synced items are mirrored into the local SwiftData library with
-/// provider-prefixed ids ("miniflux:123", "greader:inoreader:456"), and
-/// read state is pushed back on the next sync.
+/// provider-prefixed ids ("miniflux:123", "greader:inoreader:456").
+/// Read and favorite changes are queued on the article itself (#7),
+/// pushed at once and again at the start of every sync until the
+/// provider accepts them, and refresh reconciles the server's values
+/// into every field that is not still pending.
 enum HostedProviderKind: String, CaseIterable, Identifiable {
     case miniflux, inoreader, theOldReader, bazqux
     var id: String { rawValue }
@@ -161,12 +164,193 @@ final class HostedSync {
         if !quiet { Announcer.announce(message) }
     }
 
-    /// Pulls feeds and latest entries into the local library. Returns new count.
+    /// Pushes queued read/favorite changes first, then pulls feeds and
+    /// latest entries into the local library. A push the provider
+    /// refuses or never answers does not stop the pull: the change
+    /// stays pending on its article, refresh leaves that field alone,
+    /// and the next sync tries again. Returns new count.
+    /// `pushChanges` is off only for validating an unsaved candidate
+    /// account in Settings: queued changes are never written to a
+    /// server the user has not actually saved.
     @discardableResult
-    func sync(config: HostedConfig, in context: ModelContext) async throws -> Int {
+    func sync(config: HostedConfig, in context: ModelContext,
+              pushChanges: Bool = true) async throws -> Int {
+        let waiting = pushChanges ? await pushPending(config: config, in: context) : 0
+        let added: Int
         switch config.kind {
-        case .miniflux: return try await syncMiniflux(config: config, in: context)
-        default: return try await syncGReader(config: config, in: context)
+        case .miniflux: added = try await syncMiniflux(config: config, in: context)
+        default: added = try await syncGReader(config: config, in: context)
+        }
+        if waiting > 0 {
+            announce("\(waiting) read or favorite changes could not reach \(config.kind.title) yet. "
+                     + "They are saved on this device and will sync on a later refresh.")
+        }
+        return added
+    }
+
+    // MARK: Read and favorite outbox (#7)
+
+    /// One push at a time across every HostedSync: Miniflux favorites
+    /// are a toggle, so two overlapping pushes could toggle one twice.
+    private static var pushInFlight = false
+
+    /// The provider's own id for a mirrored article, or nil when the
+    /// article does not belong to this account. This prefix guard is
+    /// what stops a single stored account from ever sending another
+    /// provider's (or a local feed's) ids to the active server;
+    /// non-matching pending changes are left queued untouched.
+    nonisolated static func remoteArticleID(_ articleID: String,
+                                            for kind: HostedProviderKind) -> String? {
+        if kind == .miniflux {
+            guard articleID.hasPrefix("miniflux:") else { return nil }
+            let raw = String(articleID.dropFirst("miniflux:".count))
+            // Entry ids are integers; anything else is not a Miniflux
+            // article this app mirrored (a feed-scoped local id, say).
+            guard let id = Int(raw), id > 0 else { return nil }
+            return String(id)
+        }
+        let prefix = "greader:\(kind.rawValue):"
+        guard articleID.hasPrefix(prefix) else { return nil }
+        let raw = String(articleID.dropFirst(prefix.count))
+        return raw.isEmpty ? nil : raw
+    }
+
+    /// Applies the server's read/favorite values to a stored article,
+    /// field by field, skipping any field this device still owes the
+    /// provider. Writes only real changes, so an unchanged refresh
+    /// does not dirty every synced article.
+    static func reconcile(_ article: Article, remoteRead: Bool, remoteFavorite: Bool) {
+        if article.pendingHostedRead == nil, article.isRead != remoteRead {
+            article.isRead = remoteRead
+        }
+        if article.pendingHostedFavorite == nil, article.isFavorite != remoteFavorite {
+            article.isFavorite = remoteFavorite
+        }
+    }
+
+    /// Sends every queued change that belongs to this account, in the
+    /// desktop providers' batches of 200 (providers/miniflux.py,
+    /// providers/theoldreader.py and family). A pending value is
+    /// cleared only after the provider accepts it and only if the
+    /// user has not changed it again while the request was in flight.
+    /// Returns how many of this account's changes are still waiting.
+    @discardableResult
+    func pushPending(config: HostedConfig, in context: ModelContext) async -> Int {
+        while Self.pushInFlight {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        Self.pushInFlight = true
+        defer { Self.pushInFlight = false }
+
+        let queued = (try? context.fetch(FetchDescriptor<Article>(
+            predicate: #Predicate { $0.pendingHostedRead != nil || $0.pendingHostedFavorite != nil }))) ?? []
+        let mine: [(article: Article, remoteID: String)] = queued.compactMap { article in
+            Self.remoteArticleID(article.id, for: config.kind).map { (article, $0) }
+        }
+        guard !mine.isEmpty else { return 0 }
+        if config.kind == .miniflux {
+            await pushMiniflux(mine, config: config)
+        } else {
+            await pushGReader(mine, config: config)
+        }
+        try? context.save()
+        return mine.reduce(0) { total, item in
+            total + (item.article.pendingHostedRead == nil ? 0 : 1)
+                + (item.article.pendingHostedFavorite == nil ? 0 : 1)
+        }
+    }
+
+    /// Clears a pending read value the provider accepted, unless the
+    /// user changed it again while the request was in flight.
+    private func acceptedRead(_ article: Article, sent: Bool) {
+        if article.pendingHostedRead == sent { article.pendingHostedRead = nil }
+    }
+
+    private func acceptedFavorite(_ article: Article, sent: Bool) {
+        if article.pendingHostedFavorite == sent { article.pendingHostedFavorite = nil }
+    }
+
+    /// Miniflux writes, matching the desktop provider: read state in
+    /// batches through PUT /v1/entries (mark-all-read goes through the
+    /// same per-article batches, never a feed or account mark-all, so
+    /// articles outside the list the user marked are never touched),
+    /// and favorites one at a time because the API only toggles a
+    /// bookmark, so the current server value is read first and the
+    /// toggle sent only when it differs. One failed batch or article
+    /// stays pending and does not stop the rest.
+    private func pushMiniflux(_ mine: [(article: Article, remoteID: String)],
+                              config: HostedConfig) async {
+        for read in [true, false] {
+            let items = mine.filter { $0.article.pendingHostedRead == read }
+            for chunk in Self.chunks(items, of: 200) {
+                let ids = chunk.compactMap { Int($0.remoteID) }
+                guard ids.count == chunk.count else { continue }
+                do {
+                    try await send(config: config, path: "/v1/entries", method: "PUT",
+                                   json: ["entry_ids": ids, "status": read ? "read" : "unread"])
+                    for item in chunk { acceptedRead(item.article, sent: read) }
+                } catch {
+                    continue
+                }
+            }
+        }
+        for item in mine {
+            guard let favorite = item.article.pendingHostedFavorite else { continue }
+            do {
+                let entry: MFEntry = try await request(
+                    config: config, path: "/v1/entries/\(item.remoteID)", decode: MFEntry.self)
+                if entry.starred != favorite {
+                    try await send(config: config,
+                                   path: "/v1/entries/\(item.remoteID)/bookmark", method: "PUT")
+                }
+                acceptedFavorite(item.article, sent: favorite)
+            } catch {
+                continue
+            }
+        }
+    }
+
+    /// Google Reader writes, matching the desktop Inoreader, The Old
+    /// Reader, and BazQux providers: POST edit-tag with one i field
+    /// per item and a (add) or r (remove) for the read or starred
+    /// state, in batches of 200. Mark-all-read uses the same
+    /// per-article batches, never mark-all-as-read on a stream, so
+    /// only the articles the user actually marked are touched.
+    private func pushGReader(_ mine: [(article: Article, remoteID: String)],
+                             config: HostedConfig) async {
+        for isReadField in [true, false] {
+            let state = isReadField ? "user/-/state/com.google/read"
+                                    : "user/-/state/com.google/starred"
+            for value in [true, false] {
+                let items = mine.filter {
+                    (isReadField ? $0.article.pendingHostedRead
+                                 : $0.article.pendingHostedFavorite) == value
+                }
+                for chunk in Self.chunks(items, of: 200) {
+                    var pairs = chunk.map { ("i", $0.remoteID) }
+                    pairs.append((value ? "a" : "r", state))
+                    do {
+                        try await send(config: config, path: "/reader/api/0/edit-tag",
+                                       method: "POST", form: pairs)
+                        for item in chunk {
+                            if isReadField {
+                                acceptedRead(item.article, sent: value)
+                            } else {
+                                acceptedFavorite(item.article, sent: value)
+                            }
+                        }
+                    } catch {
+                        continue
+                    }
+                }
+            }
+        }
+    }
+
+    nonisolated static func chunks<T>(_ items: [T], of size: Int) -> [[T]] {
+        guard size > 0, !items.isEmpty else { return [] }
+        return stride(from: 0, to: items.count, by: size).map {
+            Array(items[$0..<min($0 + size, items.count)])
         }
     }
 
@@ -243,11 +427,10 @@ final class HostedSync {
                 }
                 let articleID = "miniflux:\(entry.id)"
                 if let existing = articlesByFeedID[feed.id]?[articleID] {
-                    // Write only real changes: an unconditional write dirties
-                    // every synced article and re-renders every visible row.
-                    let isRead = entry.status == "read"
-                    if existing.isRead != isRead { existing.isRead = isRead }
-                    if existing.isFavorite != entry.starred { existing.isFavorite = entry.starred }
+                    // The server wins field by field, except a change
+                    // this device still owes it (#7).
+                    Self.reconcile(existing, remoteRead: entry.status == "read",
+                                   remoteFavorite: entry.starred)
                     continue
                 }
                 let article = Article(id: articleID, title: entry.title, url: entry.url,
@@ -302,25 +485,35 @@ final class HostedSync {
                 context.insert(feed)
                 feedsByID[feedID] = feed
             }
-            var knownIDs = Set(feed.articles.map(\.id))
+            var knownByID: [String: Article] = [:]
+            for article in feed.articles { knownByID[article.id] = article }
             let encoded = sub.id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? sub.id
             let items: GRItems = try await request(config: config, path: "/reader/api/0/stream/contents/\(encoded)?n=50&output=json", decode: GRItems.self)
             for item in items.items ?? [] {
                 let articleID = "greader:\(config.kind.rawValue):\(item.id)"
-                if knownIDs.contains(articleID) { continue }
-                knownIDs.insert(articleID)
-                let link = item.canonical?.first?.href ?? item.alternate?.first?.href ?? ""
                 let cats = item.categories ?? []
+                let remoteRead = cats.contains(where: { $0.hasSuffix("/state/com.google/read") })
+                let remoteFavorite = cats.contains(where: { $0.hasSuffix("/state/com.google/starred") })
+                if let existing = knownByID[articleID] {
+                    // Existing items used to be skipped, so a change
+                    // made on the web or desktop never arrived (#7).
+                    // The server wins field by field, except a change
+                    // this device still owes it.
+                    Self.reconcile(existing, remoteRead: remoteRead,
+                                   remoteFavorite: remoteFavorite)
+                    continue
+                }
+                let link = item.canonical?.first?.href ?? item.alternate?.first?.href ?? ""
                 let article = Article(id: articleID, title: item.title ?? "Untitled", url: link,
                                       content: item.content?.content ?? item.summary?.content ?? "",
                                       date: item.published.map { Date(timeIntervalSince1970: TimeInterval($0)) },
                                       author: item.author ?? "",
-                                      isRead: cats.contains(where: { $0.hasSuffix("/state/com.google/read") }),
-                                      isFavorite: cats.contains(where: { $0.hasSuffix("/state/com.google/starred") }),
+                                      isRead: remoteRead, isFavorite: remoteFavorite,
                                       mediaURL: item.enclosure?.first?.href,
                                       mediaType: item.enclosure?.first?.type, feed: feed)
                 feed.articles.append(article)
                 context.insert(article)
+                knownByID[articleID] = article
                 added += 1
             }
         }
@@ -362,13 +555,19 @@ final class HostedSync {
     /// unreserved set escaped, so a password containing &, = or +
     /// survives the exchange intact. Keys are sorted for stable tests.
     nonisolated static func formURLEncoded(_ fields: [String: String]) -> Data {
+        formURLEncoded(pairs: fields.keys.sorted().map { ($0, fields[$0] ?? "") })
+    }
+
+    /// Ordered pairs, because edit-tag repeats the i field once per
+    /// item (#7) and a dictionary cannot carry that.
+    nonisolated static func formURLEncoded(pairs: [(String, String)]) -> Data {
         var allowed = CharacterSet.alphanumerics
         allowed.insert(charactersIn: "-._~")
-        let pairs = fields.keys.sorted().map { key in
+        let encoded = pairs.map { key, value in
             "\(key.addingPercentEncoding(withAllowedCharacters: allowed) ?? key)="
-                + "\((fields[key] ?? "").addingPercentEncoding(withAllowedCharacters: allowed) ?? "")"
+                + "\(value.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")"
         }
-        return Data(pairs.joined(separator: "&").utf8)
+        return Data(encoded.joined(separator: "&").utf8)
     }
 
     /// ClientLogin answers either line-based (SID=..., Auth=...) or,
@@ -466,14 +665,39 @@ final class HostedSync {
 
     private func request<T: Decodable & Sendable>(config: HostedConfig, path: String, decode: T.Type,
                                                  method: String = "GET", body: [String: Any]? = nil) async throws -> T {
+        let data = try await perform(config: config, path: path, method: method, json: body)
+        // Miniflux pages are ~4 MB of JSON; decoding on the main actor
+        // stalled the UI. Decode detached and hand back the value.
+        return try await Task.detached(priority: .userInitiated) {
+            try JSONDecoder().decode(T.self, from: data)
+        }.value
+    }
+
+    /// A write whose answer carries nothing to decode: Miniflux status
+    /// and bookmark writes answer 204, edit-tag answers plain text.
+    /// Success is the HTTP status alone, so an empty body can never be
+    /// mistaken for a failure (or a failure for success).
+    private func send(config: HostedConfig, path: String, method: String,
+                      json: [String: Any]? = nil, form: [(String, String)]? = nil) async throws {
+        _ = try await perform(config: config, path: path, method: method, json: json, form: form)
+    }
+
+    /// The one authenticated provider request: pinned secure base
+    /// (#13), credential in a header only, never in the URL or a log.
+    private func perform(config: HostedConfig, path: String, method: String,
+                         json: [String: Any]? = nil,
+                         form: [(String, String)]? = nil) async throws -> Data {
         guard let base = Self.requestBaseURL(for: config),
               let url = URL(string: base + path) else { throw LibraryError.invalidURL }
         var request = URLRequest(url: url)
         request.timeoutInterval = 30
         request.httpMethod = method
-        if let body {
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        if let json {
+            request.httpBody = try JSONSerialization.data(withJSONObject: json)
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        } else if let form {
+            request.httpBody = Self.formURLEncoded(pairs: form)
+            request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         }
         if config.kind == .miniflux {
             request.setValue(config.token, forHTTPHeaderField: "X-Auth-Token")
@@ -484,10 +708,6 @@ final class HostedSync {
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw LibraryError.httpStatus(http.statusCode)
         }
-        // Miniflux pages are ~4 MB of JSON; decoding on the main actor
-        // stalled the UI. Decode detached and hand back the value.
-        return try await Task.detached(priority: .userInitiated) {
-            try JSONDecoder().decode(T.self, from: data)
-        }.value
+        return data
     }
 }

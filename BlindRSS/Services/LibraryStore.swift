@@ -259,23 +259,92 @@ final class LibraryStore {
 
     // MARK: Articles
 
+    /// Read and favorite changes apply locally at once; a hosted
+    /// article also queues the value it owes its provider (#7), in the
+    /// same save, so quitting or losing the network right after the
+    /// action cannot lose it. The push then runs in the background:
+    /// a failure is spoken honestly and the change stays queued for
+    /// the next refresh, which will not overwrite it meanwhile.
+    private func queueHostedRead(_ article: Article) {
+        if article.isHosted { article.pendingHostedRead = article.isRead }
+    }
+
+    private static var backgroundPushRunning = false
+    private static var backgroundPushAgain = false
+    private static var lastPushFailureSpoken: Date?
+
+    private func pushHostedChanges(in context: ModelContext) {
+        guard let config = HostedConfig.load() else { return }
+        // Coalesce a burst of actions into one push, plus one more pass
+        // for anything queued while it ran; a failed push is not
+        // retried in a loop, the next action or refresh tries again.
+        if Self.backgroundPushRunning {
+            Self.backgroundPushAgain = true
+            return
+        }
+        Self.backgroundPushRunning = true
+        let sync = HostedSync(session: session)
+        Task {
+            defer { Self.backgroundPushRunning = false }
+            while true {
+                Self.backgroundPushAgain = false
+                let waiting = await sync.pushPending(config: config, in: context)
+                if waiting > 0 {
+                    // Honest, but not once per article opened offline.
+                    if (Self.lastPushFailureSpoken ?? .distantPast)
+                        .timeIntervalSinceNow < -300 {
+                        Self.lastPushFailureSpoken = Date()
+                        Announcer.announce("Could not reach \(config.kind.title) yet. "
+                                           + "The change is saved on this device and will sync on a later refresh.")
+                    }
+                    return
+                }
+                if !Self.backgroundPushAgain { return }
+            }
+        }
+    }
+
     func setRead(_ article: Article, read: Bool, in context: ModelContext) {
         article.isRead = read
         if read { article.openedAt = Date() }
+        queueHostedRead(article)
         try? context.save()
         Announcer.announce(read ? "Marked as read." : "Marked as unread.")
+        if article.isHosted { pushHostedChanges(in: context) }
+    }
+
+    /// Opening (or finishing) an article marks it read quietly: the
+    /// reader appearing is the feedback. Same hosted queue as the
+    /// explicit action, so reading on the phone reaches the server.
+    func markOpenedRead(_ article: Article, in context: ModelContext) {
+        guard !article.isRead else { return }
+        article.isRead = true
+        article.openedAt = Date()
+        queueHostedRead(article)
+        try? context.save()
+        if article.isHosted { pushHostedChanges(in: context) }
     }
 
     func toggleFavorite(_ article: Article, in context: ModelContext) {
         article.isFavorite.toggle()
+        if article.isHosted { article.pendingHostedFavorite = article.isFavorite }
         try? context.save()
         Announcer.announce(article.isFavorite ? "Added to favorites." : "Removed from favorites.")
+        if article.isHosted { pushHostedChanges(in: context) }
     }
 
     func markAllRead(in articles: [Article], context: ModelContext) {
-        for article in articles where !article.isRead { article.isRead = true }
+        var queuedHosted = false
+        for article in articles where !article.isRead {
+            article.isRead = true
+            queueHostedRead(article)
+            queuedHosted = queuedHosted || article.isHosted
+        }
         try? context.save()
         Announcer.announce("Marked \(articles.count) articles as read.")
+        // One background push for the whole list; HostedSync batches
+        // it 200 articles at a time.
+        if queuedHosted { pushHostedChanges(in: context) }
     }
 
     /// Restores a deleted article from its snapshot and clears the tombstone.
