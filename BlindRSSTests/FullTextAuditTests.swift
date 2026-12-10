@@ -365,8 +365,10 @@ private func renderedReaderElements(_ blocks: [ReaderBlock]) throws -> [ReaderAc
     }
     window.frame = CGRect(x: 0, y: 0, width: 390, height: 4000)
     window.rootViewController = host
-    window.isHidden = false
+    window.makeKeyAndVisible()
     host.view.frame = window.bounds
+    host.beginAppearanceTransition(true, animated: false)
+    host.endAppearanceTransition()
     defer {
         window.isHidden = true
         window.rootViewController = nil
@@ -374,11 +376,13 @@ private func renderedReaderElements(_ blocks: [ReaderBlock]) throws -> [ReaderAc
     var nodes: [ReaderAccessibilityNode] = []
     // Layout is synchronous; the bounded run-loop turns only cover a
     // hosting view that defers its first render to the next pass.
-    for _ in 0..<20 {
+    UIAccessibility.post(notification: .layoutChanged, argument: nil)
+    for _ in 0..<40 {
         host.view.setNeedsLayout()
         host.view.layoutIfNeeded()
         nodes = []
-        collectAccessibilityElements(host.view, into: &nodes, depth: 0)
+        var seen = Set<ObjectIdentifier>()
+        collectAccessibilityElements(host.view, into: &nodes, seen: &seen, depth: 0)
         if !nodes.isEmpty { break }
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
     }
@@ -389,31 +393,37 @@ private func renderedReaderElements(_ blocks: [ReaderBlock]) throws -> [ReaderAc
 }
 
 @MainActor
-private func collectAccessibilityElements(_ object: NSObject, into nodes: inout [ReaderAccessibilityNode], depth: Int) {
-    guard depth < 64 else { return }
+private func collectAccessibilityElements(_ object: NSObject, into nodes: inout [ReaderAccessibilityNode],
+                                          seen: inout Set<ObjectIdentifier>, depth: Int) {
+    guard depth < 64, seen.insert(ObjectIdentifier(object)).inserted else { return }
     if object.isAccessibilityElement {
         nodes.append(ReaderAccessibilityNode(label: object.accessibilityLabel ?? "",
                                              isHeader: object.accessibilityTraits.contains(.header)))
         return
     }
-    if let elements = object.accessibilityElements, !elements.isEmpty {
+    // SwiftUI hangs its elements off the hosting view, but a container
+    // can also list children that yield nothing; only stop at a source
+    // that actually produced elements, otherwise keep walking the
+    // view hierarchy (the first runner attempt returned empty here).
+    let before = nodes.count
+    if let elements = object.accessibilityElements {
         for case let child as NSObject in elements {
-            collectAccessibilityElements(child, into: &nodes, depth: depth + 1)
+            collectAccessibilityElements(child, into: &nodes, seen: &seen, depth: depth + 1)
         }
-        return
+        if nodes.count > before { return }
     }
     let count = object.accessibilityElementCount()
     if count > 0, count != NSNotFound {
         for index in 0..<count {
             if let child = object.accessibilityElement(at: index) as? NSObject {
-                collectAccessibilityElements(child, into: &nodes, depth: depth + 1)
+                collectAccessibilityElements(child, into: &nodes, seen: &seen, depth: depth + 1)
             }
         }
-        return
+        if nodes.count > before { return }
     }
     if let view = object as? UIView {
         for subview in view.subviews where !subview.isHidden {
-            collectAccessibilityElements(subview, into: &nodes, depth: depth + 1)
+            collectAccessibilityElements(subview, into: &nodes, seen: &seen, depth: depth + 1)
         }
     }
 }
