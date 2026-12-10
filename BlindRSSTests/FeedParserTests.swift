@@ -2092,18 +2092,21 @@ final class PermanentDeletionTombstoneTests: XCTestCase {
         }
 
         entries([(70, "https://h.example/one"), (72, "https://h.example/two")])
-        XCTAssertEqual(try await hosted.sync(config: config, in: context), 2)
+        let firstSync = try await hosted.sync(config: config, in: context)
+        XCTAssertEqual(firstSync, 2)
         let feed = try XCTUnwrap(context.fetch(FetchDescriptor<Feed>()).first)
         UserDefaults.standard.set("permanent", forKey: "deleteBehavior")
         LibraryStore().deleteArticle(
             try XCTUnwrap(feed.articles.first { $0.id == "miniflux:70" }), in: context)
 
         // Same server identifier again: stays out.
-        XCTAssertEqual(try await hosted.sync(config: config, in: context), 0)
+        let sameIDSync = try await hosted.sync(config: config, in: context)
+        XCTAssertEqual(sameIDSync, 0)
         XCTAssertEqual(feed.articles.map(\.id), ["miniflux:72"])
         // Upstream guid change: a new server entry under the same link.
         entries([(71, "https://h.example/one"), (72, "https://h.example/two")])
-        XCTAssertEqual(try await hosted.sync(config: config, in: context), 0)
+        let changedIDSync = try await hosted.sync(config: config, in: context)
+        XCTAssertEqual(changedIDSync, 0)
         XCTAssertEqual(feed.articles.map(\.id), ["miniflux:72"])
     }
 }
