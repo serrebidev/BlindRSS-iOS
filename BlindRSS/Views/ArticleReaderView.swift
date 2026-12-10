@@ -19,6 +19,21 @@ struct ArticleReaderView: View {
     @State private var translatedBlocks: [ReaderBlock]?
     @State private var showTranslation = false
     @State private var isTranslating = false
+    /// Spoken and shown when translation fails; the original blocks
+    /// stay on screen, so a failure never blanks the article (#13).
+    @State private var translationFailure: String?
+    /// Opt-in automatic translation and its target language (#13),
+    /// persisted across articles and launches.
+    @AppStorage(TranslationTarget.autoTranslateStorageKey) private var autoTranslate = false
+    @AppStorage(TranslationTarget.storageKey) private var targetLanguageCode = TranslationTarget.defaultCode()
+
+    private var resolvedTargetCode: String {
+        TranslationTarget.resolvedCode(stored: targetLanguageCode)
+    }
+
+    private var resolvedTargetName: String {
+        TranslationTarget.localizedName(forCode: resolvedTargetCode)
+    }
     @State private var threadLines: [String]?
     @State private var isFetchingThread = false
     @State private var isResolvingStream = false
@@ -44,7 +59,11 @@ struct ArticleReaderView: View {
         // last frames and the list's first frame at the same time.
         let memo = textMemo.prepare(for: article)
         let feedText = memo.feedText
-        let bodyBlocks = (showTranslation ? translatedBlocks : nil) ?? fullText ?? memo.feedBlocks
+        // The untranslated blocks at this render, whatever is showing:
+        // translation (re)starts always run on these, never on an
+        // already-translated copy of the article.
+        let originalBlocks = fullText ?? memo.feedBlocks
+        let bodyBlocks = (showTranslation ? translatedBlocks : nil) ?? originalBlocks
         let descriptionChapters = memo.descriptionChapters
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
@@ -114,11 +133,79 @@ struct ArticleReaderView: View {
                             Task { await translateBody(blocks: bodyBlocks) }
                         }
                     } label: {
-                        Label(isTranslating ? "Translating" : (showTranslation ? "Show Original" : "Translate"),
+                        Label(isTranslating ? "Translating" : (showTranslation ? "Show Original" : "Translate into \(resolvedTargetName)"),
                               systemImage: "character.bubble")
                     }
                     .disabled(isTranslating)
-                    .accessibilityHint("Translates this article into your device language: on this device with Apple Translate when both languages are downloaded, otherwise with a public translation service. No account or key is needed.")
+                    .accessibilityLabel(isTranslating ? "Translating article" : (showTranslation ? "Show original text" : "Translate article into \(resolvedTargetName)"))
+                    .accessibilityValue(showTranslation ? "Translated into \(resolvedTargetName)" : "Original text")
+                    .accessibilityHint("Translates this article into \(resolvedTargetName): on this device with Apple Translate when both languages are downloaded, otherwise with a public translation service. No account or key is needed. If translation fails, the original article stays on screen.")
+                }
+
+                // Translation choices (issue #13): target language,
+                // the automatic-translation opt-in, and the
+                // Original/Translated switch once a translation
+                // exists. VoiceOver labels and values name the
+                // language in full; the failure line is what keeps a
+                // failed translation from ever reading as a blank or
+                // broken article.
+                VStack(alignment: .leading, spacing: 8) {
+                    Picker("Target Language", selection: $targetLanguageCode) {
+                        ForEach(TranslationTarget.options(stored: targetLanguageCode), id: \.self) { code in
+                            Text(TranslationTarget.localizedName(forCode: code)).tag(code)
+                        }
+                    }
+                    .accessibilityLabel("Target language")
+                    .accessibilityValue(resolvedTargetName)
+                    .accessibilityHint("Choose the language articles are translated into.")
+                    Toggle("Automatically translate articles", isOn: $autoTranslate)
+                        .accessibilityHint("When on, each article is translated into \(resolvedTargetName) automatically when it opens.")
+                    if translatedBlocks != nil {
+                        Picker("Article Text", selection: $showTranslation) {
+                            Text("Original").tag(false)
+                            Text("Translated").tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        .accessibilityLabel("Article text")
+                        .accessibilityValue(showTranslation ? "Translated into \(resolvedTargetName)" : "Original")
+                        .accessibilityHint("Switches between the original article and its translation into \(resolvedTargetName).")
+                    }
+                    if let translationFailure {
+                        Text(translationFailure)
+                            .font(.subheadline)
+                            .accessibilityLabel(translationFailure)
+                    }
+                }
+                .onChange(of: targetLanguageCode) { _, _ in
+                    // A translation in the old language is not a
+                    // translation in the new one: drop it, show the
+                    // original, and retranslate at once when the
+                    // automatic opt-in is on.
+                    translatedBlocks = nil
+                    showTranslation = false
+                    translationFailure = nil
+                    let name = TranslationTarget.localizedName(forCode: TranslationTarget.resolvedCode(stored: targetLanguageCode))
+                    Announcer.announce("Target language \(name). Showing the original article.")
+                    if autoTranslate {
+                        Task { await translateBody(blocks: originalBlocks) }
+                    }
+                }
+                .onChange(of: autoTranslate) { _, enabled in
+                    if enabled {
+                        Announcer.announce("Automatic translation on. Translating this article into \(resolvedTargetName).")
+                        Task { await translateBody(blocks: originalBlocks) }
+                    } else {
+                        showTranslation = false
+                        Announcer.announce("Automatic translation off. Showing the original article.")
+                    }
+                }
+                .onChange(of: showTranslation) { _, showing in
+                    // Switching back to Original is already spoken by
+                    // the control that asked for it; arriving at the
+                    // translation is the change that needs a voice.
+                    if showing, translatedBlocks != nil {
+                        Announcer.announce(ArticleTranslationDecision.successMessage(targetName: resolvedTargetName))
+                    }
                 }
 
                 if let youTubeID {
@@ -288,7 +375,11 @@ struct ArticleReaderView: View {
             // feed blocks until fullText is set), so the reader is never
             // blank or blocked while the full text loads (issue #61).
             if fullText == nil {
+                // loadFullText runs the automatic translation itself
+                // once the fetched blocks are the ones on screen.
                 await loadFullText(feedText: textMemo.feedText, announceFailure: false)
+            } else if autoTranslate, let cached = fullText {
+                await translateBody(blocks: cached)
             }
         }
         .toolbar {
@@ -320,47 +411,92 @@ struct ArticleReaderView: View {
             AppleIntelligence.adoptVideo(fetched.videoURL, for: article)
             Announcer.announce(fetched.videoURL == nil ? "Full text loaded."
                                : "This article is a video. Its transcript and a Play button are loaded.")
+            // Opt-in automatic translation (#13) runs on the fetched
+            // blocks, so a later full-text load never leaves a stale
+            // translation of the feed teaser on screen.
+            if autoTranslate {
+                await translateBody(blocks: fetched.blocks)
+            } else if showTranslation {
+                // The translation on screen was made from the shorter
+                // feed text; drop it rather than pass it off as a
+                // translation of the full text just fetched.
+                translatedBlocks = nil
+                showTranslation = false
+            }
         } catch {
             if announceFailure { Announcer.announce(error.localizedDescription) }
         }
         isFetchingFullText = false
     }
 
-    /// Translates the visible blocks into the device's preferred
-    /// language through the keyless public backends, keeping each
-    /// block's heading flag so the translated article navigates the
-    /// same way.
+    /// Translates the visible blocks into the chosen target
+    /// language (#13), keeping each block's heading flag so the
+    /// translated article navigates the same way. Unchanged content
+    /// for the same target comes from the bounded cache and is never
+    /// retranslated. On any failure the original blocks stay on
+    /// screen with a spoken and visible message: never blank.
     private func translateBody(blocks: [ReaderBlock]) async {
-        let target = Locale.current.language.languageCode?.identifier ?? "en"
-        isTranslating = true
-        // Apple Translate first: private, offline, and no rate limits,
-        // when the article's language and the device language are both
-        // downloaded on this device.
-        if let onDevice = await AppleIntelligence.translateOnDevice(blocks.map(\.text), to: Locale.current.language) {
-            translatedBlocks = zip(blocks, onDevice).map { ReaderBlock(isHeading: $0.isHeading, text: $1) }
-            showTranslation = true
-            isTranslating = false
-            Announcer.announce("Translation loaded.")
+        guard !isTranslating, !blocks.isEmpty else { return }
+        let target = resolvedTargetCode
+        let targetName = TranslationTarget.localizedName(forCode: target)
+        let content = blocks.map(\.text).joined(separator: "\n\n")
+        if TranslationTarget.isAlreadyInTarget(content: content, target: target) {
+            showTranslation = false
+            translationFailure = nil
+            Announcer.announce(ArticleTranslationDecision.alreadyInTargetMessage(targetName: targetName))
             return
         }
-        var result: [ReaderBlock] = []
+        if let cached = TranslationCache.shared.translatedBlocks(forContent: content, target: target),
+           cached.count == blocks.count {
+            applyTranslation(cached, to: blocks, targetName: targetName)
+            return
+        }
+        isTranslating = true
+        // Apple Translate first: private, offline, and no rate limits,
+        // when the article's language and the target language are both
+        // downloaded on this device.
+        if let onDevice = await AppleIntelligence.translateOnDevice(blocks.map(\.text),
+                                                                    to: Locale.Language(identifier: target)),
+           onDevice.count == blocks.count {
+            TranslationCache.shared.store(translated: onDevice, forContent: content, target: target)
+            isTranslating = false
+            applyTranslation(onDevice, to: blocks, targetName: targetName)
+            return
+        }
+        var result: [String] = []
         var failed = false
         for block in blocks {
             if let translated = await TranslateService.translate(block.text, to: target) {
-                result.append(ReaderBlock(isHeading: block.isHeading, text: translated))
+                result.append(translated)
             } else {
                 failed = true
                 break
             }
         }
         isTranslating = false
-        if failed {
-            Announcer.announce("Translation failed. The public translation services did not answer.")
+        if failed || result.isEmpty {
+            // bodyBlocks falls back to the original blocks, so the
+            // article remains readable; the failure is both shown
+            // above the article and spoken.
+            showTranslation = false
+            translationFailure = ArticleTranslationDecision.failureMessage(targetName: targetName)
+            Announcer.announce(translationFailure ?? ArticleTranslationDecision.failureMessage(targetName: targetName))
         } else {
-            translatedBlocks = result
-            showTranslation = true
-            Announcer.announce("Translation loaded.")
+            TranslationCache.shared.store(translated: result, forContent: content, target: target)
+            applyTranslation(result, to: blocks, targetName: targetName)
         }
+    }
+
+    /// Shows a finished translation: heading flags are carried over
+    /// from the original blocks, and the switch to Translated is
+    /// spoken with the language named in full.
+    private func applyTranslation(_ texts: [String], to blocks: [ReaderBlock], targetName: String) {
+        translatedBlocks = zip(blocks, texts).map { pair in
+            ReaderBlock(isHeading: pair.0.isHeading, text: pair.1)
+        }
+        showTranslation = true
+        translationFailure = nil
+        // The showTranslation onChange speaks the success message.
     }
 
     /// Summarize, Key Points, and a question box (Apple Intelligence,

@@ -357,12 +357,17 @@ struct PodcastArchiveView: View {
     @Environment(\.modelContext) private var context
     @State private var store = LibraryStore()
     @State private var filter = ""
+    @AppStorage(ArticleSortPreference.fieldStorageKey) private var sortFieldRaw = ArticleSortField.date.rawValue
+    @AppStorage(ArticleSortPreference.directionStorageKey) private var sortDirectionRaw = ArticleSortDirection.descending.rawValue
     @Bindable var feed: Feed
 
     private var episodes: [Article] {
-        feed.articles.filter { $0.hasMedia }
-            .filter { filter.isEmpty || $0.title.localizedCaseInsensitiveContains(filter) }
-            .sorted { ($0.date ?? .distantPast) > ($1.date ?? .distantPast) }
+        // The shared article sort (issue #14), defaulting to the
+        // newest-first order this list always used.
+        let preference = ArticleSortPreference(storedField: sortFieldRaw, storedDirection: sortDirectionRaw)
+        return ArticleSorting.sorted(feed.articles.filter { $0.hasMedia }
+            .filter { filter.isEmpty || $0.title.localizedCaseInsensitiveContains(filter) },
+            preference: preference)
     }
 
     var body: some View {

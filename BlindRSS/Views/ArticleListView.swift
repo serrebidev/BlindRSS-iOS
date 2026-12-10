@@ -29,7 +29,16 @@ struct ArticleListView: View {
     @State private var articleToShare: Article?
     /// Desktop article filters and sorting (Ctrl+1..6 views, Sort menu).
     @State private var mediaFilter = "all"
-    @State private var sortNewestFirst = true
+    /// The persisted sort choice (issue #14): field and direction,
+    /// defaulting to newest first so nothing changes until the user
+    /// picks another order. Stored raw keys feed the shared
+    /// ArticleSortPreference, decoded with a safe fallback.
+    @AppStorage(ArticleSortPreference.fieldStorageKey) private var sortFieldRaw = ArticleSortField.date.rawValue
+    @AppStorage(ArticleSortPreference.directionStorageKey) private var sortDirectionRaw = ArticleSortDirection.descending.rawValue
+
+    private var sortPreference: ArticleSortPreference {
+        ArticleSortPreference(storedField: sortFieldRaw, storedDirection: sortDirectionRaw)
+    }
     @AppStorage(ArticleAction.storageKey) private var storedActionOrder = ""
     @AppStorage("appleIntelligence.enabled") private var appleIntelligenceEnabled = true
     @State private var showingBriefing = false
@@ -134,9 +143,12 @@ struct ArticleListView: View {
                 || article.content.localizedCaseInsensitiveContains(searchText)
                 || article.author.localizedCaseInsensitiveContains(searchText)
         }
-        // The query already sorts newest first.
-        if !sortNewestFirst { result.reverse() }
-        return result
+        // One shared sorting function for every scope this list can
+        // show (regular feeds, library views, saved searches,
+        // categories, smart folders), with a deterministic tie-break
+        // (issue #14). The query pre-sorts newest-first only to fetch
+        // in a sensible order; this decides the displayed order.
+        return ArticleSorting.sorted(result, preference: sortPreference)
     }
 
     var body: some View {
@@ -189,6 +201,12 @@ struct ArticleListView: View {
             }
         }
         .searchable(text: $searchText, prompt: "Search articles")
+        // Speaking the new order (issue #14): the list re-sorts at
+        // once, and the change is announced because the rows under
+        // VoiceOver focus have just been reordered.
+        .onChange(of: sortPreference) { _, newPreference in
+            Announcer.announce(newPreference.spokenLabel)
+        }
         // A search Siri or Apple Intelligence sent (SearchArticlesIntent).
         .task(id: AppNavigator.shared.searchText) {
             guard let term = AppNavigator.shared.searchText else { return }
@@ -213,13 +231,22 @@ struct ArticleListView: View {
                         Text("With Media Only").tag("with")
                         Text("Without Media Only").tag("without")
                     }
-                    Button(sortNewestFirst ? "Sort Oldest First" : "Sort Newest First") {
-                        sortNewestFirst.toggle()
+                    Picker("Sort By", selection: $sortFieldRaw) {
+                        ForEach(ArticleSortField.allCases) { field in
+                            Text(field.title).tag(field.rawValue)
+                        }
+                    }
+                    Picker("Sort Order", selection: $sortDirectionRaw) {
+                        ForEach(ArticleSortDirection.allCases) { direction in
+                            Text(direction.title).tag(direction.rawValue)
+                        }
                     }
                 } label: {
                     Label("Filter and Sort", systemImage: "line.3.horizontal.decrease.circle")
                 }
-                .accessibilityHint("Filters by media and changes sort order.")
+                .accessibilityLabel("Filter and Sort")
+                .accessibilityValue(sortPreference.spokenLabel)
+                .accessibilityHint("Filters by media and chooses the article sort field and order. \(sortPreference.spokenLabel)")
             }
             if offersAppleIntelligence, !articles.isEmpty {
                 ToolbarItem(placement: .secondaryAction) {
