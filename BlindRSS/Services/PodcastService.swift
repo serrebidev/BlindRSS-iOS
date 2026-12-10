@@ -51,14 +51,23 @@ enum PodcastService {
     }
 
     static func searchPodcasts(term: String) async throws -> [SearchResult] {
-        var components = URLComponents(string: "https://itunes.apple.com/search")
-        components?.queryItems = [
-            URLQueryItem(name: "term", value: term),
-            URLQueryItem(name: "entity", value: "podcast"),
-            URLQueryItem(name: "limit", value: "25"),
-        ]
-        guard let url = components?.url else { return [] }
-        let (data, _) = try await URLSession.shared.data(from: url)
+        try await searchPodcasts(term: term, locale: .device)
+    }
+
+    /// Locale-aware Apple Podcasts search (#19): the iTunes Search API's
+    /// `country` parameter scopes results to that storefront. A non-200
+    /// response throws, so Discover can label the failed source instead
+    /// of silently showing nothing for it.
+    static func searchPodcasts(term: String, locale: DiscoverLocale) async throws -> [SearchResult] {
+        guard let url = DiscoverQuery.applePodcastsURL(term: term, locale: locale) else {
+            throw URLError(.badURL)
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 12
+        let (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+            throw URLError(.badServerResponse)
+        }
         return try parseSearchJSON(data: data)
     }
 
@@ -80,12 +89,19 @@ enum PodcastService {
     }
 
     /// gPodder search: RSS feeds and podcasts by name, no key required.
-    static func searchFeeds(term: String) async -> [FeedResult] {
+    /// Throws on transport or HTTP failure (#19) so Discover can label
+    /// the failed source; gPodder takes no locale parameter.
+    static func searchFeeds(term: String) async throws -> [FeedResult] {
         var components = URLComponents(string: "https://gpodder.net/search.json")
         components?.queryItems = [URLQueryItem(name: "q", value: term)]
-        guard let url = components?.url,
-              let (data, _) = try? await URLSession.shared.data(from: url) else { return [] }
-        return (try? parseGPodderJSON(data: data)) ?? []
+        guard let url = components?.url else { throw URLError(.badURL) }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 12
+        let (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+            throw URLError(.badServerResponse)
+        }
+        return try parseGPodderJSON(data: data)
     }
 
     private struct FeedsearchResponse: Decodable, Sendable {
@@ -94,12 +110,19 @@ enum PodcastService {
     }
 
     /// feedsearch.dev: finds feeds for a site URL (desktop Feedsearch).
-    static func searchFeedsearch(siteURL: String) async -> [FeedResult] {
+    /// Throws on transport or HTTP failure (#19) so Discover can label
+    /// the failed source; feedsearch takes no locale parameter.
+    static func searchFeedsearch(siteURL: String) async throws -> [FeedResult] {
         var components = URLComponents(string: "https://feedsearch.dev/api/v1/search")
         components?.queryItems = [URLQueryItem(name: "url", value: siteURL)]
-        guard let url = components?.url,
-              let (data, _) = try? await URLSession.shared.data(from: url),
-              let decoded = try? JSONDecoder().decode(FeedsearchResponse.self, from: data) else { return [] }
+        guard let url = components?.url else { throw URLError(.badURL) }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 12
+        let (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+            throw URLError(.badServerResponse)
+        }
+        let decoded = try JSONDecoder().decode(FeedsearchResponse.self, from: data)
         return (decoded.feeds ?? []).map { FeedResult(title: $0.title ?? $0.url, url: $0.url, website: siteURL) }
     }
 
@@ -150,18 +173,24 @@ enum PodcastService {
 enum DirectorySearch {
     typealias Result = PodcastService.FeedResult
 
+    /// Best-effort combined search kept for compatibility: a failed
+    /// source contributes nothing. Discover uses DiscoverySearch instead,
+    /// which labels each failure (#19).
     static func searchAll(term: String) async -> [Result] {
-        async let fyyd = searchFyyd(term: term)
-        async let podverse = searchPodverse(term: term)
-        async let feedly = searchFeedly(term: term)
-        async let newsblur = searchNewsBlur(term: term)
-        async let reddit = searchReddit(term: term)
-        async let lemmy = searchLemmy(term: term)
-        async let mastodon = searchMastodon(term: term)
-        async let bluesky = searchBluesky(term: term)
-        async let piefed = searchPieFed(term: term)
-        async let groupsIO = searchGroupsIO(term: term)
-        async let feedspot = searchFeedspot(term: term)
+        func load(_ work: () async throws -> [Result]) async -> [Result] {
+            (try? await work()) ?? []
+        }
+        async let fyyd = load { try await searchFyyd(term: term) }
+        async let podverse = load { try await searchPodverse(term: term) }
+        async let feedly = load { try await searchFeedly(term: term) }
+        async let newsblur = load { try await searchNewsBlur(term: term) }
+        async let reddit = load { try await searchReddit(term: term) }
+        async let lemmy = load { try await searchLemmy(term: term) }
+        async let mastodon = load { try await searchMastodon(term: term) }
+        async let bluesky = load { try await searchBluesky(term: term) }
+        async let piefed = load { try await searchPieFed(term: term) }
+        async let groupsIO = load { try await searchGroupsIO(term: term) }
+        async let feedspot = load { try await searchFeedspot(term: term) }
         var results = await fyyd + podverse + feedly + newsblur + reddit + lemmy
             + mastodon + bluesky + piefed + groupsIO + feedspot
         results += constructedNewsResults(term: term)
@@ -170,38 +199,44 @@ enum DirectorySearch {
     }
 
     /// Google News and Bing News need no lookup: the result is a news
-    /// search feed for the term itself (desktop does the same).
-    static func constructedNewsResults(term: String) -> [Result] {
+    /// search feed for the term itself (desktop does the same). The
+    /// Google News URL carries the chosen locale (#19); Bing News takes
+    /// no locale parameter in the desktop construction.
+    static func constructedNewsResults(term: String, locale: DiscoverLocale = .device) -> [Result] {
         let trimmed = term.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty else { return [] }
-        let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmed
-        let locale = Locale.current
-        let language = locale.language.languageCode?.identifier ?? "en"
-        let region = locale.region?.identifier ?? "US"
+        guard !trimmed.isEmpty,
+              let googleURL = DiscoverQuery.googleNewsURL(term: trimmed, locale: locale),
+              let bingURL = DiscoverQuery.bingNewsURL(term: trimmed) else { return [] }
         return [
             Result(title: "Google News: \(trimmed)",
-                   url: "https://news.google.com/rss/search?q=\(encoded)&hl=\(language)-\(region)&gl=\(region)&ceid=\(region):\(language)",
+                   url: googleURL.absoluteString,
                    website: "https://news.google.com", source: "Google News"),
             Result(title: "Bing News: \(trimmed)",
-                   url: "https://www.bing.com/news/search?q=\(encoded)&format=rss",
+                   url: bingURL.absoluteString,
                    website: "https://www.bing.com/news", source: "Bing News"),
         ]
     }
 
     // MARK: Network plumbing
 
-    private static func fetch(_ urlString: String, acceptHTML: Bool = false) async -> Data? {
-        guard let url = URL(string: urlString) else { return nil }
+    /// Transport and HTTP failures throw (#19), so a failed directory
+    /// can be labelled in Discover instead of looking empty.
+    private static func fetchOrThrow(_ urlString: String, acceptHTML: Bool = false) async throws -> Data {
+        guard let url = URL(string: urlString) else { throw URLError(.badURL) }
         var request = URLRequest(url: url)
         request.timeoutInterval = 12
         request.setValue("BlindRSS-iOS/1.0", forHTTPHeaderField: "User-Agent")
         if acceptHTML { request.setValue("text/html", forHTTPHeaderField: "Accept") }
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+            throw URLError(.badServerResponse)
+        }
         return data
     }
 
-    private static func jsonData(_ urlString: String) async -> Data? { await fetch(urlString) }
+    private static func jsonDataOrThrow(_ urlString: String) async throws -> Data {
+        try await fetchOrThrow(urlString)
+    }
 
     private static func object(_ data: Data?) -> Any? {
         data.flatMap { try? JSONSerialization.jsonObject(with: $0) }
@@ -219,8 +254,8 @@ enum DirectorySearch {
 
     // MARK: fyyd
 
-    static func searchFyyd(term: String) async -> [Result] {
-        parseFyyd(await jsonData("https://api.fyyd.de/0.2/search/podcast?term=\(query(term))&count=20"))
+    static func searchFyyd(term: String) async throws -> [Result] {
+        parseFyyd(try await jsonDataOrThrow("https://api.fyyd.de/0.2/search/podcast?term=\(query(term))&count=20"))
     }
 
     static func parseFyyd(_ data: Data?) -> [Result] {
@@ -235,8 +270,8 @@ enum DirectorySearch {
 
     // MARK: Podverse
 
-    static func searchPodverse(term: String) async -> [Result] {
-        parsePodverse(await jsonData("https://api.podverse.fm/api/v1/podcast?searchTitle=\(query(term))"))
+    static func searchPodverse(term: String) async throws -> [Result] {
+        parsePodverse(try await jsonDataOrThrow("https://api.podverse.fm/api/v1/podcast?searchTitle=\(query(term))"))
     }
 
     static func parsePodverse(_ data: Data?) -> [Result] {
@@ -252,8 +287,8 @@ enum DirectorySearch {
 
     // MARK: Feedly
 
-    static func searchFeedly(term: String) async -> [Result] {
-        parseFeedly(await jsonData("https://cloud.feedly.com/v3/search/feeds?q=\(query(term))"))
+    static func searchFeedly(term: String) async throws -> [Result] {
+        parseFeedly(try await jsonDataOrThrow("https://cloud.feedly.com/v3/search/feeds?q=\(query(term))"))
     }
 
     static func parseFeedly(_ data: Data?) -> [Result] {
@@ -268,8 +303,8 @@ enum DirectorySearch {
 
     // MARK: NewsBlur
 
-    static func searchNewsBlur(term: String) async -> [Result] {
-        parseNewsBlur(await jsonData("https://www.newsblur.com/discover/autocomplete?term=\(query(term))&v=2"))
+    static func searchNewsBlur(term: String) async throws -> [Result] {
+        parseNewsBlur(try await jsonDataOrThrow("https://www.newsblur.com/discover/autocomplete?term=\(query(term))&v=2"))
     }
 
     static func parseNewsBlur(_ data: Data?) -> [Result] {
@@ -286,8 +321,8 @@ enum DirectorySearch {
 
     // MARK: Reddit
 
-    static func searchReddit(term: String) async -> [Result] {
-        parseReddit(await jsonData("https://www.reddit.com/subreddits/search.json?q=\(query(term))&limit=10"))
+    static func searchReddit(term: String) async throws -> [Result] {
+        parseReddit(try await jsonDataOrThrow("https://www.reddit.com/subreddits/search.json?q=\(query(term))&limit=10"))
     }
 
     static func parseReddit(_ data: Data?) -> [Result] {
@@ -302,13 +337,13 @@ enum DirectorySearch {
 
     // MARK: Lemmy and PieFed (Lemmy-shaped community search)
 
-    static func searchLemmy(term: String) async -> [Result] {
-        parseCommunities(await jsonData("https://lemmy.world/api/v3/search?q=\(query(term))&type_=Communities&sort=TopAll&limit=15"),
+    static func searchLemmy(term: String) async throws -> [Result] {
+        parseCommunities(try await jsonDataOrThrow("https://lemmy.world/api/v3/search?q=\(query(term))&type_=Communities&sort=TopAll&limit=15"),
                          source: "Lemmy")
     }
 
-    static func searchPieFed(term: String) async -> [Result] {
-        parseCommunities(await jsonData("https://piefed.social/api/alpha/search?q=\(query(term))&type_=Communities&limit=10"),
+    static func searchPieFed(term: String) async throws -> [Result] {
+        parseCommunities(try await jsonDataOrThrow("https://piefed.social/api/alpha/search?q=\(query(term))&type_=Communities&limit=10"),
                          source: "PieFed")
     }
 
@@ -337,10 +372,10 @@ enum DirectorySearch {
 
     // MARK: Mastodon
 
-    static func searchMastodon(term: String) async -> [Result] {
+    static func searchMastodon(term: String) async throws -> [Result] {
         var url = "https://mastodon.social/api/v2/search?q=\(query(term))&limit=12"
         if term.contains("@"), term.contains(".") { url += "&resolve=true" }
-        return parseMastodon(await jsonData(url), instance: "https://mastodon.social")
+        return parseMastodon(try await jsonDataOrThrow(url), instance: "https://mastodon.social")
     }
 
     static func parseMastodon(_ data: Data?, instance: String) -> [Result] {
@@ -363,8 +398,8 @@ enum DirectorySearch {
 
     // MARK: Bluesky
 
-    static func searchBluesky(term: String) async -> [Result] {
-        parseBluesky(await jsonData("https://public.api.bsky.app/xrpc/app.bsky.actor.searchActors?q=\(query(term))&limit=12"))
+    static func searchBluesky(term: String) async throws -> [Result] {
+        parseBluesky(try await jsonDataOrThrow("https://public.api.bsky.app/xrpc/app.bsky.actor.searchActors?q=\(query(term))&limit=12"))
     }
 
     static func parseBluesky(_ data: Data?) -> [Result] {
@@ -379,9 +414,9 @@ enum DirectorySearch {
 
     // MARK: Groups.io (public directory pages are HTML)
 
-    static func searchGroupsIO(term: String) async -> [Result] {
-        guard let data = await fetch("https://groups.io/search?q=\(query(term))", acceptHTML: true),
-              let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .windowsCP1252) else { return [] }
+    static func searchGroupsIO(term: String) async throws -> [Result] {
+        let data = try await fetchOrThrow("https://groups.io/search?q=\(query(term))", acceptHTML: true)
+        guard let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .windowsCP1252) else { return [] }
         return parseGroupsIO(html)
     }
 
@@ -404,13 +439,13 @@ enum DirectorySearch {
 
     // MARK: Feedspot (curated topic pages are HTML)
 
-    static func searchFeedspot(term: String) async -> [Result] {
+    static func searchFeedspot(term: String) async throws -> [Result] {
         let slug = term.lowercased().map { $0.isLetter || $0.isNumber ? $0 : "_" }
             .reduce(into: "") { if $1 != "_" || !$0.hasSuffix("_") { $0.append($1) } }
             .trimmingCharacters(in: CharacterSet(charactersIn: "_"))
-        guard !slug.isEmpty,
-              let data = await fetch("https://rss.feedspot.com/\(slug)_rss_feeds/", acceptHTML: true),
-              let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .windowsCP1252) else { return [] }
+        guard !slug.isEmpty else { return [] }
+        let data = try await fetchOrThrow("https://rss.feedspot.com/\(slug)_rss_feeds/", acceptHTML: true)
+        guard let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .windowsCP1252) else { return [] }
         return parseFeedspot(html)
     }
 

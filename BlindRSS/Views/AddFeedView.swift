@@ -108,6 +108,10 @@ struct SettingsView: View {
     @AppStorage("refreshOnStartup") private var refreshOnStartup = true
     @AppStorage("refreshInterval") private var refreshInterval = LibraryStore.defaultRefreshInterval
     @AppStorage("notificationsEnabled") private var notificationsEnabled = false
+    @AppStorage(ArticleNotificationPolicy.individualKey) private var individualArticleNotifications = false
+    @AppStorage(ArticleNotificationPolicy.capKey) private var articleNotificationCap = 0
+    @AppStorage(ArticleNotificationPolicy.summaryKey) private var articleNotificationSummary = true
+    @State private var notificationPermissionDenied = false
     @AppStorage("autoDownloadPodcasts") private var autoDownloadPodcasts = false
     @AppStorage("maxDownloads") private var maxDownloads = 32
     @AppStorage("playbackSpeed") private var playbackSpeed = 1.0
@@ -202,8 +206,31 @@ struct SettingsView: View {
                     Toggle("Notifications for new articles", isOn: $notificationsEnabled)
                         .accessibilityHint("Posts a notification after a refresh finds new articles.")
                         .onChange(of: notificationsEnabled) { _, enabled in
-                            if enabled { Task { _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) } }
+                            if enabled { Task { await requestNotificationAuthorization() } }
                         }
+                    Toggle("Notify about individual new articles", isOn: $individualArticleNotifications)
+                        .accessibilityHint("Posts one notification per new article, showing its title and feed name, instead of a single count. Tapping a notification opens the article.")
+                        .onChange(of: individualArticleNotifications) { _, enabled in
+                            if enabled { Task { await requestNotificationAuthorization() } }
+                        }
+                    Stepper(value: $articleNotificationCap, in: 0...25) {
+                        Text(articleNotificationCap == 0
+                             ? "Maximum article notifications per refresh: Unlimited"
+                             : "Maximum article notifications per refresh: \(articleNotificationCap)")
+                    }
+                    .accessibilityLabel("Maximum article notifications per refresh")
+                    .accessibilityValue(articleNotificationCap == 0 ? "Unlimited" : "\(articleNotificationCap)")
+                    .accessibilityHint("Limits how many individual article notifications one refresh may post. Zero means unlimited.")
+                    .disabled(!individualArticleNotifications)
+                    Toggle("Summary notification when the cap is reached", isOn: $articleNotificationSummary)
+                        .accessibilityHint("When a refresh finds more new articles than the maximum, posts one summary notification saying how many were suppressed.")
+                        .disabled(!individualArticleNotifications)
+                    if notificationPermissionDenied {
+                        Text("Notifications are not allowed for BlindRSS. Enable them in iOS Settings, under Notifications, to receive article notifications.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("Notifications are not allowed for BlindRSS. Enable them in iOS Settings.")
+                    }
                 } header: {
                     Text("Library")
                         .accessibilityAddTraits(.isHeader)
@@ -367,6 +394,7 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("Settings")
+            .task { await refreshNotificationPermission() }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
@@ -389,6 +417,23 @@ struct SettingsView: View {
 
     private var appVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
+    }
+
+    /// Asks for notification permission and refreshes the denied-state
+    /// caption, with the outcome announced instead of silently ignored.
+    private func requestNotificationAuthorization() async {
+        let granted = (try? await UNUserNotificationCenter.current()
+            .requestAuthorization(options: [.alert, .sound])) ?? false
+        notificationPermissionDenied = !granted
+        await refreshNotificationPermission()
+        if !granted {
+            Announcer.announce("Notifications are not allowed for BlindRSS. Enable them in iOS Settings.")
+        }
+    }
+
+    private func refreshNotificationPermission() async {
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        notificationPermissionDenied = settings.authorizationStatus == .denied
     }
 
     private func importTakeout(_ result: Result<URL, Error>) {
