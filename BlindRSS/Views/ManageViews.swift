@@ -10,7 +10,10 @@ import SwiftUI
 /// Every row mirrors touch swipes with VoiceOver actions.
 struct DeletedArticlesView: View {
     @Environment(\.modelContext) private var context
-    @Query(sort: \DeletedArticle.deletedAt, order: .reverse) private var deleted: [DeletedArticle]
+    // Permanently deleted rows stay in the store as refresh tombstones
+    // (#9); the recoverable bin shows only soft deletes.
+    @Query(filter: #Predicate<DeletedArticle> { $0.purged == false },
+           sort: \DeletedArticle.deletedAt, order: .reverse) private var deleted: [DeletedArticle]
     @State private var store = LibraryStore()
 
     var body: some View {
@@ -489,7 +492,7 @@ struct ProviderSettingsView: View {
                             // must not overwrite a previously working
                             // account, so the candidate syncs first and is
                             // only committed once the provider accepts it.
-                            let added = try await hosted.sync(config: candidate, in: context)
+                            let added = try await hosted.sync(config: candidate, in: context, pushChanges: false)
                             if candidate.save() {
                                 token = candidate.token; password = ""
                                 statusMessage = "Sync complete. \(added) new articles."

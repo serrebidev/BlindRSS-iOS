@@ -153,6 +153,14 @@ final class LibraryStore {
                 return false
             }
         }
+        // Tombstones go with the feed (#9): unsubscribing ends the
+        // deletion record, a later re-subscribe starts clean, and rows
+        // are never orphaned under a feed id that may not be stable
+        // across a re-add.
+        let feedID = feed.id
+        let tombstones = (try? context.fetch(FetchDescriptor<DeletedArticle>(
+            predicate: #Predicate { $0.feedID == feedID }))) ?? []
+        for tombstone in tombstones { context.delete(tombstone) }
         context.delete(feed)
         do {
             try context.save()
@@ -331,29 +339,115 @@ final class LibraryStore {
 
     // MARK: Articles
 
+    /// Read and favorite changes apply locally at once; a hosted
+    /// article also queues the value it owes its provider (#7), in the
+    /// same save, so quitting or losing the network right after the
+    /// action cannot lose it. The push then runs in the background:
+    /// a failure is spoken honestly and the change stays queued for
+    /// the next refresh, which will not overwrite it meanwhile.
+    private func queueHostedRead(_ article: Article) {
+        if article.isHosted { article.pendingHostedRead = article.isRead }
+    }
+
+    private static var backgroundPushRunning = false
+    private static var backgroundPushAgain = false
+    private static var lastPushFailureSpoken: Date?
+
+    private func pushHostedChanges(in context: ModelContext) {
+        guard let config = HostedConfig.load() else { return }
+        // Coalesce a burst of actions into one push, plus one more pass
+        // for anything queued while it ran; a failed push is not
+        // retried in a loop, the next action or refresh tries again.
+        if Self.backgroundPushRunning {
+            Self.backgroundPushAgain = true
+            return
+        }
+        Self.backgroundPushRunning = true
+        let sync = HostedSync(session: session)
+        Task {
+            defer { Self.backgroundPushRunning = false }
+            while true {
+                Self.backgroundPushAgain = false
+                let waiting = await sync.pushPending(config: config, in: context)
+                if waiting > 0 {
+                    // Honest, but not once per article opened offline.
+                    if (Self.lastPushFailureSpoken ?? .distantPast)
+                        .timeIntervalSinceNow < -300 {
+                        Self.lastPushFailureSpoken = Date()
+                        Announcer.announce("Could not reach \(config.kind.title) yet. "
+                                           + "The change is saved on this device and will sync on a later refresh.")
+                    }
+                    return
+                }
+                if !Self.backgroundPushAgain { return }
+            }
+        }
+    }
+
     func setRead(_ article: Article, read: Bool, in context: ModelContext) {
         article.isRead = read
         if read { article.openedAt = Date() }
+        queueHostedRead(article)
         try? context.save()
         Announcer.announce(read ? "Marked as read." : "Marked as unread.")
+        if article.isHosted { pushHostedChanges(in: context) }
+    }
+
+    /// Opening (or finishing) an article marks it read quietly: the
+    /// reader appearing is the feedback. Same hosted queue as the
+    /// explicit action, so reading on the phone reaches the server.
+    func markOpenedRead(_ article: Article, in context: ModelContext) {
+        guard !article.isRead else { return }
+        article.isRead = true
+        article.openedAt = Date()
+        queueHostedRead(article)
+        try? context.save()
+        if article.isHosted { pushHostedChanges(in: context) }
     }
 
     func toggleFavorite(_ article: Article, in context: ModelContext) {
         article.isFavorite.toggle()
+        if article.isHosted { article.pendingHostedFavorite = article.isFavorite }
         try? context.save()
         Announcer.announce(article.isFavorite ? "Added to favorites." : "Removed from favorites.")
+        if article.isHosted { pushHostedChanges(in: context) }
     }
 
     func markAllRead(in articles: [Article], context: ModelContext) {
-        for article in articles where !article.isRead { article.isRead = true }
+        var queuedHosted = false
+        for article in articles where !article.isRead {
+            article.isRead = true
+            queueHostedRead(article)
+            queuedHosted = queuedHosted || article.isHosted
+        }
         try? context.save()
         Announcer.announce("Marked \(articles.count) articles as read.")
+        // One background push for the whole list; HostedSync batches
+        // it 200 articles at a time.
+        if queuedHosted { pushHostedChanges(in: context) }
     }
 
     /// Restores a deleted article from its snapshot and clears the tombstone.
+    /// A permanently deleted row has no snapshot and is never restorable,
+    /// however the caller reached it (#9).
     func restoreDeleted(_ deleted: DeletedArticle, in context: ModelContext) {
+        guard !deleted.purged else {
+            Announcer.announce("This article was permanently deleted and cannot be restored.")
+            return
+        }
         let feedID = deleted.feedID
         guard let feed = (try? context.fetch(FetchDescriptor<Feed>(predicate: #Predicate { $0.id == feedID })))?.first else { return }
+        // Already back in the library (for example re-added by hand):
+        // the restore is satisfied, so just clear the bin row instead of
+        // inserting a second article under the same unique id.
+        let articleID = deleted.articleID
+        if (try? context.fetchCount(FetchDescriptor<Article>(
+            predicate: #Predicate { $0.id == articleID }))) ?? 0 > 0 {
+            context.delete(deleted)
+            try? context.save()
+            Announcer.announce("That article is already in the library.")
+            return
+        }
         let article = Article(id: deleted.articleID, title: deleted.title ?? "Untitled",
                               url: deleted.url ?? "", content: deleted.content ?? "",
                               summary: deleted.summary, dateRaw: deleted.dateRaw ?? "",
@@ -367,11 +461,40 @@ final class LibraryStore {
         Announcer.announce("Restored \(article.title).")
     }
 
+    /// Permanent deletion from the bin keeps a stripped suppression
+    /// record (#9) instead of deleting the row, which let the next
+    /// refresh resurrect any item still present upstream.
     func purgeDeleted(_ deleted: DeletedArticle, in context: ModelContext) {
-        deleted.purged = true
-        context.delete(deleted)
-        try? context.save()
-        Announcer.announce("Permanently deleted.")
+        deleted.markPermanentlyDeleted()
+        save(context, success: "Permanently deleted.",
+             failure: "The permanent deletion could not be saved.")
+    }
+
+    /// The one DeletedArticle row for an article, fetched or inserted.
+    /// The row id is unique, so deleting an article a stale row already
+    /// names must reuse that row, never insert a second one.
+    private func deletionRow(feedID: String, article: Article,
+                             in context: ModelContext) -> DeletedArticle {
+        let rowID = "\(feedID):\(article.id)"
+        var descriptor = FetchDescriptor<DeletedArticle>(predicate: #Predicate { $0.id == rowID })
+        descriptor.fetchLimit = 1
+        if let existing = (try? context.fetch(descriptor))?.first { return existing }
+        let row = DeletedArticle(feedID: feedID, article: article)
+        context.insert(row)
+        return row
+    }
+
+    /// Saves and speaks the outcome honestly: a deletion that did not
+    /// reach the store must not be announced as done. No rollback, which
+    /// would also discard unrelated unsaved work in the same context
+    /// (a filter rule deleting mid-refresh, for example).
+    private func save(_ context: ModelContext, success: String, failure: String) {
+        do {
+            try context.save()
+            Announcer.announce(success)
+        } catch {
+            Announcer.announce(failure)
+        }
     }
 
     /// Deletes an article following the configured delete behaviour
@@ -383,10 +506,16 @@ final class LibraryStore {
         guard let feed = article.feed else { return }
         switch UserDefaults.standard.string(forKey: "deleteBehavior") ?? "deleted" {
         case "permanent":
+            // Direct permanent deletion records the same stripped
+            // tombstone as purging from the bin (#9); it used to record
+            // nothing, so refresh brought the article straight back.
             let title = article.title
+            let row = deletionRow(feedID: feed.id, article: article, in: context)
+            row.url = article.url
+            row.markPermanentlyDeleted()
             context.delete(article)
-            try? context.save()
-            Announcer.announce("Deleted \(title) permanently.")
+            save(context, success: "Deleted \(title) permanently.",
+                 failure: "The permanent deletion could not be saved.")
         case "category":
             let category = UserDefaults.standard.string(forKey: "deleteCategory") ?? ""
             let target = category.isEmpty ? "Deleted" : category
@@ -395,10 +524,12 @@ final class LibraryStore {
             try? context.save()
             Announcer.announce("Moved \(article.title) to \(target).")
         default:
-            context.insert(DeletedArticle(feedID: feed.id, article: article))
+            let title = article.title
+            deletionRow(feedID: feed.id, article: article, in: context)
+                .refreshSnapshot(from: article)
             context.delete(article)
-            try? context.save()
-            Announcer.announce("Deleted \(article.title).")
+            save(context, success: "Deleted \(title).",
+                 failure: "The deletion could not be saved.")
         }
     }
 
@@ -427,12 +558,13 @@ final class LibraryStore {
     /// Returns how many articles were added and how many of those may
     /// raise the new-article notification (feed not muted, no rule said
     /// skip, article not deleted by a rule).
+    // Internal, not private, so tests can refresh a feed from parsed
+    // entries without the network (#9).
     @discardableResult
-    private func merge(entries: [ParsedEntry], into feed: Feed, in context: ModelContext) -> (added: Int, notifiable: Int) {
-        let feedID = feed.id
-        let tombstones = (try? context.fetch(FetchDescriptor<DeletedArticle>(
-            predicate: #Predicate { $0.feedID == feedID }))) ?? []
-        let tombstonedIDs = Set(tombstones.map(\.articleID))
+    func merge(entries: [ParsedEntry], into feed: Feed, in context: ModelContext) -> (added: Int, notifiable: Int) {
+        let tombstones = DeletionTombstones.index(feedID: feed.id, in: context)
+        let ambiguousURLs = DeletionTombstoneIndex.ambiguousURLs(
+            entries.map { (id: "\(feed.id):\($0.guid)", url: $0.link) })
         // One dictionary build replaces a linear scan per entry: a feed
         // with 2,000 stored articles and 100 new entries used to do
         // 200,000 string comparisons per refresh.
@@ -446,7 +578,7 @@ final class LibraryStore {
         var notifiable = 0
         for entry in entries {
             let articleID = "\(feed.id):\(entry.guid)"
-            if tombstonedIDs.contains(articleID) || tombstonedIDs.contains(entry.guid) { continue }
+            if tombstones.suppressesID(articleID: articleID, alternateID: entry.guid) { continue }
             if let existing = existingByID[articleID] {
                 // Write only fields that changed. Unconditional writes
                 // dirtied every stored article on every refresh, so each
@@ -463,6 +595,11 @@ final class LibraryStore {
                 update(\.mediaURL, entry.mediaURL)
                 update(\.mediaType, entry.mediaType)
             } else {
+                // A deleted article whose guid changed upstream is still
+                // the deleted article when the link is the same (#9).
+                // Only re-adds are blocked: a live article sharing the
+                // link keeps updating above.
+                if tombstones.suppressesURL(entry.link, ambiguous: ambiguousURLs) { continue }
                 // Retention: a refresh never inserts articles already
                 // past the cutoff (desktop issue #106).
                 if let cutoff, let date = entry.date, date < cutoff { continue }
