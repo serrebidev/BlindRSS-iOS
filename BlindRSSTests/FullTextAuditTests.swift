@@ -2,13 +2,18 @@
 // This file is part of BlindRSS
 // SPDX-License-Identifier: MIT
 
+import SwiftUI
+import UIKit
 import XCTest
 
 /// Full-text audit regressions (tracking repo serrebi/BlindRSS issues
 /// #60-#63). These mirror tools/offline-tests/main.swift, which runs the
 /// same assertions with swiftc on machines without Xcode; the fixtures
-/// live in tools/fixtures/. VoiceOver navigation itself is device-only
-/// and is NOT covered here (see issue #62).
+/// live in tools/fixtures/. The reader's accessibility hierarchy is
+/// checked below by hosting ReaderBlocksView (the view the reader
+/// renders its body with) and walking the UIKit accessibility tree
+/// SwiftUI produces; actual VoiceOver speech and gestures remain a
+/// device check (issue #62).
 final class FullTextAuditTests: XCTestCase {
     private let aaURL = "https://www.androidauthority.com/oneplus-bootloader-unlocking-restriction-coloros-16-3587810/"
     private let aaHTML = """
@@ -206,5 +211,209 @@ final class FullTextAuditTests: XCTestCase {
     func testLonePromoHeadingIsKept() {
         XCTAssertTrue(HTMLText.plainText(from: "<p>Don’t want to miss the best from Android Authority?</p>")
             .contains("want to miss the best"))
+    }
+    // MARK: Issue #62 - the reader's accessibility hierarchy
+    //
+    // ReaderBlocksView is what ArticleReaderView renders the article body
+    // with. Hosted in a window, SwiftUI builds the same UIKit accessibility
+    // elements VoiceOver navigates; these tests walk them. If the runner
+    // cannot materialize them at all, the hierarchy tests skip (they are
+    // never silently green) and the pure trait mapping test still runs.
+
+    func testBlockAccessibilityTraitsMapping() {
+        let blocks = HTMLText.articleBlocks(fromPage: structureHTML, url: "https://example.com/results")
+        XCTAssertFalse(blocks.isEmpty)
+        for block in blocks {
+            XCTAssertEqual(block.accessibilityTraits.contains(.isHeader), block.isHeading, block.text)
+        }
+        XCTAssertEqual(ReaderBlock(isHeading: true, text: "Heading").accessibilityTraits, .isHeader)
+        XCTAssertEqual(ReaderBlock(isHeading: false, text: "Paragraph.").accessibilityTraits, [])
+    }
+
+    @MainActor
+    func testReaderHierarchyHeadingsParagraphsListsAndTables() throws {
+        let blocks = HTMLText.articleBlocks(fromPage: structureHTML, url: "https://example.com/results")
+        let nodes = try renderedReaderElements(blocks)
+        // One element per block, in document order: nothing combined or
+        // swallowed, nothing added.
+        XCTAssertEqual(nodes.map(\.label), blocks.map(\.text))
+        XCTAssertEqual(nodes.filter(\.isHeader).map(\.label), blocks.filter(\.isHeading).map(\.text))
+        // The h2 is a heading for the Headings rotor.
+        XCTAssertTrue(nodes.contains { $0.isHeader && $0.label == "Season results" })
+        // The paragraph is its own plain element.
+        let paragraph = try XCTUnwrap(nodes.first { $0.label.contains("The season ended on Sunday") })
+        XCTAssertFalse(paragraph.isHeader)
+        XCTAssertFalse(paragraph.label.contains("Season results"))
+        // Each list item is its own element.
+        let first = nodes.filter { $0.label.contains("First item of the season list") }
+        let second = nodes.filter { $0.label.contains("Second item with a details link inside it") }
+        XCTAssertEqual(first.count, 1)
+        XCTAssertEqual(second.count, 1)
+        XCTAssertFalse(first[0].label.contains("Second item"))
+        XCTAssertFalse(first[0].isHeader)
+        // Table: the header row is a heading, each data row a plain
+        // element keeping its cells together.
+        let header = try XCTUnwrap(nodes.first { $0.label.contains("Team") && $0.label.contains("Points") })
+        XCTAssertTrue(header.isHeader)
+        let falcons = try XCTUnwrap(nodes.first { $0.label.contains("Falcons") })
+        XCTAssertFalse(falcons.isHeader)
+        XCTAssertTrue(falcons.label.contains("12") && falcons.label.contains("36"))
+        XCTAssertFalse(falcons.label.contains("Bears"))
+        let bears = try XCTUnwrap(nodes.first { $0.label.contains("Bears") })
+        XCTAssertFalse(bears.isHeader)
+        // Settings off: no link targets or image descriptions are read.
+        XCTAssertFalse(nodes.contains { $0.label.contains("example.com/details") })
+        XCTAssertFalse(nodes.contains { $0.label.contains("[Image:") })
+    }
+
+    @MainActor
+    func testReaderHierarchyHonoursLinkImageAndBulletSettings() throws {
+        UserDefaults.standard.set(true, forKey: "reader.links")
+        UserDefaults.standard.set(true, forKey: "reader.altText")
+        UserDefaults.standard.set(true, forKey: "reader.bullets")
+        defer {
+            UserDefaults.standard.set(false, forKey: "reader.links")
+            UserDefaults.standard.set(false, forKey: "reader.altText")
+            UserDefaults.standard.set(false, forKey: "reader.bullets")
+        }
+        let blocks = HTMLText.articleBlocks(fromPage: structureHTML, url: "https://example.com/results")
+        let nodes = try renderedReaderElements(blocks)
+        XCTAssertEqual(nodes.map(\.label), blocks.map(\.text))
+        let link = try XCTUnwrap(nodes.first { $0.label.contains("(https://example.com/details)") })
+        XCTAssertTrue(link.label.contains("Second item"))
+        XCTAssertFalse(link.isHeader)
+        let image = try XCTUnwrap(nodes.first { $0.label.contains("[Image: The trophy on display]") })
+        XCTAssertTrue(image.label.contains("The winners received the trophy"))
+        XCTAssertTrue(nodes.contains { $0.label.hasPrefix("• First item of the season list") })
+        // Headings stay headings with the settings on.
+        XCTAssertTrue(nodes.contains { $0.isHeader && $0.label == "Season results" })
+    }
+
+    @MainActor
+    func testCachedFullTextIsStaleAfterReaderSettingsChange() {
+        UserDefaults.standard.set(false, forKey: "reader.links")
+        defer { UserDefaults.standard.set(false, forKey: "reader.links") }
+        let cache = FullTextCache()
+        cache.store([ReaderBlock(isHeading: false, text: "Second item with a details link inside it")], for: "a")
+        XCTAssertEqual(cache.blocks(for: "a")?.count, 1)
+        // Turning reader.links on makes the cached text stale: the
+        // reader and the list fetch again instead of reading old text.
+        UserDefaults.standard.set(true, forKey: "reader.links")
+        XCTAssertNil(cache.blocks(for: "a"))
+        XCTAssertNil(cache.spokenText(for: "a"))
+        UserDefaults.standard.set(false, forKey: "reader.links")
+        XCTAssertEqual(cache.spokenText(for: "a"), "Second item with a details link inside it")
+    }
+
+    // MARK: Issue #60 - the Android Authority fixture, into the reader
+
+    @MainActor
+    func testAndroidAuthorityFixtureReaderElements() throws {
+        // tools/fixtures/android_authority_promo.html, read from the
+        // checkout (the simulator reads host paths).
+        let fixture = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("tools/fixtures/android_authority_promo.html")
+        let html = try String(contentsOf: fixture, encoding: .utf8)
+        // Both bodies the reader shows: the recovered full text, and the
+        // feed text it shows first (and keeps when recovery fails).
+        let sources: [(String, [ReaderBlock])] = [
+            ("full text", HTMLText.articleBlocks(fromPage: html, url: aaURL)),
+            ("feed text", HTMLText.blocks(fromPlainText: HTMLText.plainText(from: html))),
+        ]
+        for (name, blocks) in sources {
+            let nodes = try renderedReaderElements(blocks)
+            XCTAssertEqual(nodes.map(\.label), blocks.map(\.text), name)
+            XCTAssertFalse(nodes.contains { $0.label.contains("want to miss the best") }, name)
+            XCTAssertFalse(nodes.contains { $0.label.contains("latest exclusive reports") }, name)
+            let lead = nodes.firstIndex { $0.label.contains("OnePlus is placing additional restrictions") }
+            let last = nodes.firstIndex { $0.label.contains("Google Search is unrelated") }
+            XCTAssertNotNil(lead, name)
+            XCTAssertNotNil(last, name)
+            if let lead, let last {
+                // Two separate paragraph elements, in order.
+                XCTAssertLessThan(lead, last, name)
+                XCTAssertFalse(nodes[lead].label.contains("Google Search is unrelated"), name)
+                XCTAssertFalse(nodes[lead].isHeader, name)
+                XCTAssertFalse(nodes[last].isHeader, name)
+            }
+        }
+    }
+}
+
+/// One accessibility element as VoiceOver meets it.
+private struct ReaderAccessibilityNode {
+    let label: String
+    let isHeader: Bool
+}
+
+/// Hosts the reader body (ReaderBlocksView in the reader's VStack) in a
+/// window and returns the accessibility elements SwiftUI builds for it,
+/// in VoiceOver order. Throws XCTSkip when the runner builds none at all.
+@MainActor
+private func renderedReaderElements(_ blocks: [ReaderBlock]) throws -> [ReaderAccessibilityNode] {
+    let host = UIHostingController(rootView: VStack(alignment: .leading, spacing: 16) {
+        ReaderBlocksView(blocks: blocks)
+    }
+    .padding()
+    .frame(maxWidth: .infinity, alignment: .leading))
+    let window: UIWindow
+    if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+        window = UIWindow(windowScene: scene)
+    } else {
+        window = UIWindow(frame: .zero)
+    }
+    window.frame = CGRect(x: 0, y: 0, width: 390, height: 4000)
+    window.rootViewController = host
+    window.isHidden = false
+    host.view.frame = window.bounds
+    defer {
+        window.isHidden = true
+        window.rootViewController = nil
+    }
+    var nodes: [ReaderAccessibilityNode] = []
+    // Layout is synchronous; the bounded run-loop turns only cover a
+    // hosting view that defers its first render to the next pass.
+    for _ in 0..<20 {
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        nodes = []
+        collectAccessibilityElements(host.view, into: &nodes, depth: 0)
+        if !nodes.isEmpty { break }
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    }
+    if nodes.isEmpty, !blocks.isEmpty {
+        throw XCTSkip("SwiftUI built no accessibility elements on this runner; hierarchy is device-only here.")
+    }
+    return nodes
+}
+
+@MainActor
+private func collectAccessibilityElements(_ object: NSObject, into nodes: inout [ReaderAccessibilityNode], depth: Int) {
+    guard depth < 64 else { return }
+    if object.isAccessibilityElement {
+        nodes.append(ReaderAccessibilityNode(label: object.accessibilityLabel ?? "",
+                                             isHeader: object.accessibilityTraits.contains(.header)))
+        return
+    }
+    if let elements = object.accessibilityElements, !elements.isEmpty {
+        for case let child as NSObject in elements {
+            collectAccessibilityElements(child, into: &nodes, depth: depth + 1)
+        }
+        return
+    }
+    let count = object.accessibilityElementCount()
+    if count > 0, count != NSNotFound {
+        for index in 0..<count {
+            if let child = object.accessibilityElement(at: index) as? NSObject {
+                collectAccessibilityElements(child, into: &nodes, depth: depth + 1)
+            }
+        }
+        return
+    }
+    if let view = object as? UIView {
+        for subview in view.subviews where !subview.isHidden {
+            collectAccessibilityElements(subview, into: &nodes, depth: depth + 1)
+        }
     }
 }

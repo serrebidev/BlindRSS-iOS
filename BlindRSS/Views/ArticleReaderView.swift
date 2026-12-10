@@ -172,13 +172,9 @@ struct ArticleReaderView: View {
                 }
 
                 // One element per paragraph, so VoiceOver can move through a
-                // long article by paragraph and by heading.
-                ForEach(Array(bodyBlocks.enumerated()), id: \.offset) { _, block in
-                    Text(block.text)
-                        .font(block.isHeading ? .headline : .body)
-                        .accessibilityAddTraits(block.isHeading ? .isHeader : [])
-                        .textSelection(.enabled)
-                }
+                // long article by paragraph and by heading
+                // (ReaderBlockViews.swift; its hierarchy is unit tested).
+                ReaderBlocksView(blocks: bodyBlocks)
 
                 if let youTubeID {
                     // Desktop YouTube Transcript section: captions as
