@@ -202,6 +202,16 @@ struct MiniPlayerView: View {
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .accessibilityLabel("Google Cast")
 
+                    // While casting, the existing Play/Pause, seek,
+                    // slider, and Stop controls drive the receiver;
+                    // this stops the cast itself (issue #21).
+                    if player.isCasting {
+                        controlButton("Stop Casting", systemImage: "stop.circle") {
+                            player.stop()
+                        }
+                        .accessibilityHint("Stops playback on the Cast device and on this device.")
+                    }
+
                     Menu {
                         Section("Sound") {
                             Button { showingEqualizer = true } label: { Label("Equalizer", systemImage: "slider.vertical.3") }
@@ -290,10 +300,14 @@ struct MiniPlayerView: View {
     /// up or down seeks by the seek interval.
     private func positionElement<Content: View>(chapterTitle: String?, seconds: Int,
                                                 @ViewBuilder content: () -> Content) -> some View {
-        content()
+        let base = chapterTitle.map { "\(player.formattedPosition), chapter \($0)" } ?? player.formattedPosition
+        let value = player.isCasting
+            ? "\(base), casting to \(player.castDeviceName ?? "Cast device")"
+            : base
+        return content()
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(player.currentTitle)
-            .accessibilityValue(chapterTitle.map { "\(player.formattedPosition), chapter \($0)" } ?? player.formattedPosition)
+            .accessibilityValue(value)
             .accessibilityAdjustableAction { direction in
                 switch direction {
                 case .increment: player.seek(by: seekInterval)
