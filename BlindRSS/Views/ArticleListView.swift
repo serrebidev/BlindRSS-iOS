@@ -164,10 +164,7 @@ struct ArticleListView: View {
                         player.play(article: article)
                     }
                     // Opening marks read quietly: the reader appearing is the feedback.
-                    guard !article.isRead else { return }
-                    article.isRead = true
-                    article.openedAt = Date()
-                    try? context.save()
+                    store.markOpenedRead(article, in: context)
                 }
                 // Custom Rotors: two-finger rotate, then swipe to jump
                 // between matching articles (technique: Rotor).

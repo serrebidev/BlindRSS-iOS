@@ -263,6 +263,279 @@ final class HostedSyncTests: XCTestCase {
         } catch is HostedLoginError {}
     }
 
+
+    // MARK: Hosted read and favorite sync (#7)
+
+    @MainActor
+    private func fakeHostedSync() -> HostedSync {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [FakeProviderProtocol.self]
+        return HostedSync(session: URLSession(configuration: configuration))
+    }
+
+    /// Both directions for Miniflux: a pending local read survives a
+    /// refresh that still says unread (the write failed), the server
+    /// wins every field that is not pending, and the retry sends the
+    /// desktop provider's exact batches and bookmark toggle.
+    @MainActor
+    func testMinifluxReadFavoriteSyncBothDirections() async throws {
+        let container = try ModelContainer(for: Feed.self, Article.self, Chapter.self,
+                                           DeletedArticle.self,
+                                           configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let context = container.mainContext
+        let feed = Feed(id: "miniflux:1", url: "https://x.example/feed", title: "F")
+        context.insert(feed)
+        let pending = Article(id: "miniflux:11", title: "A", url: "https://x.example/11",
+                              content: "", isRead: true, isFavorite: false, feed: feed)
+        pending.pendingHostedRead = true
+        let stale = Article(id: "miniflux:12", title: "B", url: "https://x.example/12",
+                            content: "", isRead: true, isFavorite: true, feed: feed)
+        feed.articles.append(contentsOf: [pending, stale])
+        context.insert(pending)
+        context.insert(stale)
+        try context.save()
+
+        let entry: @Sendable (Int, String, Bool) -> String = { id, status, starred in
+            #"{"id":\#(id),"feed_id":1,"title":"T\#(id)","url":"https://x.example/\#(id)","content":"","published_at":"2026-12-10T00:00:00Z","author":"","status":"\#(status)","starred":\#(starred),"enclosures":[]}"#
+        }
+        var writesFail = true
+        FakeProviderProtocol.reset()
+        defer { FakeProviderProtocol.reset() }
+        FakeProviderProtocol.handler = { request, _ in
+            let path = request.url?.path ?? ""
+            if request.httpMethod == "PUT" {
+                return writesFail ? (500, Data()) : (204, Data())
+            }
+            if path == "/v1/feeds" {
+                return (200, Data(#"[{"id":1,"title":"F","site_url":null,"feed_url":"https://x.example/feed","category":null}]"#.utf8))
+            }
+            if path == "/v1/entries/11" { return (200, Data(entry(11, "read", true).utf8)) }
+            if path == "/v1/entries/12" { return (200, Data(entry(12, "unread", true).utf8)) }
+            // Server: 11 unread but starred, 12 unread and unstarred, 13 new.
+            let page = #"{"entries":[\#(entry(11, "unread", true)),\#(entry(12, "unread", false)),\#(entry(13, "read", true))]}"#
+            return (200, Data(page.utf8))
+        }
+        let config = HostedConfig(kind: .miniflux, baseURL: "https://rss.example.com",
+                                  username: "", token: "tok")
+        let hosted = fakeHostedSync()
+        let added = try await hosted.sync(config: config, in: context)
+        XCTAssertEqual(added, 1)
+        // The failed write stays queued and refresh did not clobber it,
+        // while the unpending favorite took the server's value.
+        XCTAssertTrue(pending.isRead)
+        XCTAssertEqual(pending.pendingHostedRead, true)
+        XCTAssertTrue(pending.isFavorite)
+        // No pending change: the server wins both fields.
+        XCTAssertFalse(stale.isRead)
+        XCTAssertFalse(stale.isFavorite)
+
+        // Retry: read batch, a favorite the server has not caught up
+        // with (toggle sent), and one it already has (no toggle).
+        writesFail = false
+        pending.isFavorite = false
+        pending.pendingHostedFavorite = false
+        stale.isFavorite = true
+        stale.pendingHostedFavorite = true
+        try context.save()
+        FakeProviderProtocol.recorded = []
+        let waiting = await hosted.pushPending(config: config, in: context)
+        XCTAssertEqual(waiting, 0)
+        XCTAssertNil(pending.pendingHostedRead)
+        XCTAssertNil(pending.pendingHostedFavorite)
+        XCTAssertNil(stale.pendingHostedFavorite)
+        let puts = FakeProviderProtocol.recorded.filter { $0.request.httpMethod == "PUT" }
+        let batch = puts.first { $0.request.url?.path == "/v1/entries" }
+        XCTAssertNotNil(batch)
+        XCTAssertEqual(batch?.request.value(forHTTPHeaderField: "X-Auth-Token"), "tok")
+        XCTAssertFalse((batch?.request.url?.absoluteString ?? "").contains("tok"))
+        let sent = try JSONSerialization.jsonObject(with: batch?.body ?? Data()) as? [String: Any]
+        XCTAssertEqual(sent?["entry_ids"] as? [Int], [11])
+        XCTAssertEqual(sent?["status"] as? String, "read")
+        let bookmarks = puts.map { $0.request.url?.path ?? "" }.filter { $0.hasSuffix("/bookmark") }
+        XCTAssertEqual(bookmarks, ["/v1/entries/11/bookmark"])
+    }
+
+    /// Mark-all-read pushes per-article batches of 200, never a feed
+    /// or account mark-all that would touch unlisted articles.
+    @MainActor
+    func testMinifluxMarkAllReadBatchesOf200() async throws {
+        let container = try ModelContainer(for: Feed.self, Article.self, Chapter.self,
+                                           configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let context = container.mainContext
+        let feed = Feed(id: "miniflux:1", url: "https://x.example/feed", title: "F")
+        context.insert(feed)
+        for id in 1...201 {
+            let article = Article(id: "miniflux:\(id)", title: "T\(id)", url: "",
+                                  content: "", isRead: true, feed: feed)
+            article.pendingHostedRead = true
+            feed.articles.append(article)
+            context.insert(article)
+        }
+        try context.save()
+        FakeProviderProtocol.reset()
+        defer { FakeProviderProtocol.reset() }
+        FakeProviderProtocol.handler = { _, _ in (204, Data()) }
+        let config = HostedConfig(kind: .miniflux, baseURL: "https://rss.example.com",
+                                  username: "", token: "tok")
+        let waiting = await fakeHostedSync().pushPending(config: config, in: context)
+        XCTAssertEqual(waiting, 0)
+        XCTAssertEqual(FakeProviderProtocol.recorded.count, 2)
+        let sizes = FakeProviderProtocol.recorded.map { recorded -> Int in
+            XCTAssertEqual(recorded.request.url?.path, "/v1/entries")
+            let object = (try? JSONSerialization.jsonObject(with: recorded.body)) as? [String: Any]
+            return (object?["entry_ids"] as? [Int])?.count ?? -1
+        }
+        XCTAssertEqual(sizes.sorted(), [1, 200])
+    }
+
+    /// Both directions for the Google Reader family: existing items
+    /// are reconciled instead of skipped, a pending local change
+    /// survives a failed edit-tag, and the retry sends the desktop
+    /// providers' exact edit-tag form.
+    @MainActor
+    func testGReaderReadFavoriteSyncBothDirections() async throws {
+        let container = try ModelContainer(for: Feed.self, Article.self, Chapter.self,
+                                           DeletedArticle.self,
+                                           configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let context = container.mainContext
+        let itemID = "tag:google.com,2005:reader/item/abc"
+        let feed = Feed(id: "greader:theOldReader:feed/https://x.example/feed",
+                        url: "https://x.example/feed", title: "F")
+        context.insert(feed)
+        let pending = Article(id: "greader:theOldReader:\(itemID)", title: "A", url: "",
+                              content: "", isRead: true, isFavorite: false, feed: feed)
+        pending.pendingHostedRead = true
+        let stale = Article(id: "greader:theOldReader:item2", title: "B", url: "",
+                            content: "", isRead: false, isFavorite: false, feed: feed)
+        feed.articles.append(contentsOf: [pending, stale])
+        context.insert(pending)
+        context.insert(stale)
+        try context.save()
+
+        var writesFail = true
+        FakeProviderProtocol.reset()
+        defer { FakeProviderProtocol.reset() }
+        FakeProviderProtocol.handler = { request, _ in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/edit-tag") {
+                return writesFail ? (500, Data()) : (200, Data("OK".utf8))
+            }
+            if path.hasSuffix("/subscription/list") {
+                return (200, Data(#"{"subscriptions":[{"id":"feed/https://x.example/feed","title":"F","url":"https://x.example/feed","categories":[]}]}"#.utf8))
+            }
+            // Server: pending item unread but starred, stale item read
+            // and starred, one new item.
+            let items = #"""
+            {"items":[
+             {"id":"\#(itemID)","title":"A","categories":["user/-/state/com.google/starred"]},
+             {"id":"item2","title":"B","categories":["user/-/state/com.google/read","user/-/state/com.google/starred"]},
+             {"id":"item3","title":"C","categories":[]}]}
+            """#
+            return (200, Data(items.utf8))
+        }
+        let config = HostedConfig(kind: .theOldReader, baseURL: "https://theoldreader.com",
+                                  username: "", token: "tok")
+        let hosted = fakeHostedSync()
+        let added = try await hosted.sync(config: config, in: context)
+        XCTAssertEqual(added, 1)
+        XCTAssertTrue(pending.isRead)
+        XCTAssertEqual(pending.pendingHostedRead, true)
+        XCTAssertTrue(pending.isFavorite)
+        XCTAssertTrue(stale.isRead)
+        XCTAssertTrue(stale.isFavorite)
+
+        writesFail = false
+        pending.isFavorite = false
+        pending.pendingHostedFavorite = false
+        stale.isRead = false
+        stale.pendingHostedRead = false
+        try context.save()
+        FakeProviderProtocol.recorded = []
+        let waiting = await hosted.pushPending(config: config, in: context)
+        XCTAssertEqual(waiting, 0)
+        XCTAssertNil(pending.pendingHostedRead)
+        XCTAssertNil(pending.pendingHostedFavorite)
+        XCTAssertNil(stale.pendingHostedRead)
+        let bodies = FakeProviderProtocol.recorded.map { String(data: $0.body, encoding: .utf8) ?? "" }
+        XCTAssertEqual(FakeProviderProtocol.recorded.count, 3)
+        for recorded in FakeProviderProtocol.recorded {
+            XCTAssertEqual(recorded.request.url?.absoluteString,
+                           "https://theoldreader.com/reader/api/0/edit-tag")
+            XCTAssertEqual(recorded.request.value(forHTTPHeaderField: "Authorization"),
+                           "GoogleLogin auth=tok")
+            XCTAssertEqual(recorded.request.value(forHTTPHeaderField: "Content-Type"),
+                           "application/x-www-form-urlencoded")
+        }
+        // Item ids with colons, commas and slashes survive form encoding.
+        XCTAssertTrue(bodies.contains(
+            "i=tag%3Agoogle.com%2C2005%3Areader%2Fitem%2Fabc&a=user%2F-%2Fstate%2Fcom.google%2Fread"), "\(bodies)")
+        XCTAssertTrue(bodies.contains("i=item2&r=user%2F-%2Fstate%2Fcom.google%2Fread"), "\(bodies)")
+        XCTAssertTrue(bodies.contains(
+            "i=tag%3Agoogle.com%2C2005%3Areader%2Fitem%2Fabc&r=user%2F-%2Fstate%2Fcom.google%2Fstarred"), "\(bodies)")
+    }
+
+    /// One stored account never sends another provider's or a local
+    /// feed's ids, and their queued changes stay queued.
+    @MainActor
+    func testHostedPrefixGuard() async throws {
+        XCTAssertEqual(HostedSync.remoteArticleID("miniflux:12", for: .miniflux), "12")
+        XCTAssertNil(HostedSync.remoteArticleID("miniflux:abc", for: .miniflux))
+        XCTAssertNil(HostedSync.remoteArticleID("miniflux:1:2", for: .miniflux))
+        XCTAssertNil(HostedSync.remoteArticleID("miniflux:0", for: .miniflux))
+        XCTAssertNil(HostedSync.remoteArticleID("greader:inoreader:item", for: .theOldReader))
+        XCTAssertNil(HostedSync.remoteArticleID("greader:theOldReader:", for: .theOldReader))
+        XCTAssertNil(HostedSync.remoteArticleID("https://x.example/feed:guid", for: .miniflux))
+        XCTAssertEqual(HostedSync.remoteArticleID("greader:bazqux:tag:x", for: .bazqux), "tag:x")
+
+        let container = try ModelContainer(for: Feed.self, Article.self, Chapter.self,
+                                           configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let context = container.mainContext
+        let other = Article(id: "greader:inoreader:item", title: "A", url: "",
+                            content: "", isRead: true)
+        other.pendingHostedRead = true
+        context.insert(other)
+        try context.save()
+        FakeProviderProtocol.reset()
+        defer { FakeProviderProtocol.reset() }
+        FakeProviderProtocol.handler = { _, _ in (204, Data()) }
+        let config = HostedConfig(kind: .miniflux, baseURL: "https://rss.example.com",
+                                  username: "", token: "tok")
+        let waiting = await fakeHostedSync().pushPending(config: config, in: context)
+        XCTAssertEqual(waiting, 0)
+        XCTAssertTrue(FakeProviderProtocol.recorded.isEmpty)
+        XCTAssertEqual(other.pendingHostedRead, true)
+    }
+
+    /// The actions themselves queue hosted changes in the same save
+    /// and leave local articles purely local. No account is stored in
+    /// the test app, so nothing is pushed in the background.
+    @MainActor
+    func testActionsQueueHostedChangesOnly() throws {
+        HostedConfig.clear()
+        let container = try ModelContainer(for: Feed.self, Article.self, Chapter.self,
+                                           configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let context = container.mainContext
+        let hosted = Article(id: "miniflux:11", title: "A", url: "", content: "")
+        let second = Article(id: "greader:bazqux:item", title: "B", url: "", content: "")
+        let local = Article(id: "https://x.example/feed:guid", title: "C", url: "", content: "")
+        for article in [hosted, second, local] { context.insert(article) }
+        try context.save()
+        let store = LibraryStore()
+        store.markOpenedRead(hosted, in: context)
+        XCTAssertTrue(hosted.isRead)
+        XCTAssertEqual(hosted.pendingHostedRead, true)
+        store.setRead(hosted, read: false, in: context)
+        XCTAssertEqual(hosted.pendingHostedRead, false)
+        store.toggleFavorite(hosted, in: context)
+        XCTAssertEqual(hosted.pendingHostedFavorite, true)
+        store.markAllRead(in: [hosted, second, local], context: context)
+        XCTAssertEqual(hosted.pendingHostedRead, true)
+        XCTAssertEqual(second.pendingHostedRead, true)
+        XCTAssertTrue(local.isRead)
+        XCTAssertNil(local.pendingHostedRead)
+        XCTAssertNil(local.pendingHostedFavorite)
+    }
+
     /// Hosted feeds refresh through the account, never by feed URL.
     func testHostedFeedDetection() throws {
         // SwiftData models need a live container for their type.
@@ -1764,12 +2037,26 @@ final class FakeProviderProtocol: URLProtocol {
     static var body = Data()
     static var lastRequest: URLRequest?
     static var lastBody = Data()
+    /// Routed fake provider (#7): answers by request and body, and
+    /// every request is recorded so writes can be asserted exactly.
+    static var handler: ((URLRequest, Data) -> (Int, Data))?
+    static var recorded: [(request: URLRequest, body: Data)] = []
+
+    static func reset() {
+        status = 200
+        body = Data()
+        lastRequest = nil
+        lastBody = Data()
+        handler = nil
+        recorded = []
+    }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
         Self.lastRequest = request
+        Self.lastBody = Data()
         if let body = request.httpBody {
             Self.lastBody = body
         } else if let stream = request.httpBodyStream {
@@ -1784,10 +2071,12 @@ final class FakeProviderProtocol: URLProtocol {
             stream.close()
             Self.lastBody = data
         }
-        let response = HTTPURLResponse(url: request.url!, statusCode: Self.status,
+        Self.recorded.append((request, Self.lastBody))
+        let (status, body) = Self.handler?(request, Self.lastBody) ?? (Self.status, Self.body)
+        let response = HTTPURLResponse(url: request.url!, statusCode: status,
                                        httpVersion: "HTTP/1.1", headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Self.body)
+        client?.urlProtocol(self, didLoad: body)
         client?.urlProtocolDidFinishLoading(self)
     }
 
@@ -2108,6 +2397,61 @@ final class PermanentDeletionTombstoneTests: XCTestCase {
         let changedIDSync = try await hosted.sync(config: config, in: context)
         XCTAssertEqual(changedIDSync, 0)
         XCTAssertEqual(feed.articles.map(\.id), ["miniflux:72"])
+    }
+
+    /// The merged Google Reader path (#7 + #9): a permanently deleted
+    /// item is neither resurrected nor written back to the provider,
+    /// a live item still reconciles the server's read/favorite state,
+    /// and an upstream id change under the same link stays suppressed.
+    @MainActor
+    func testGReaderSyncRespectsTombstonesAndReconcilesLiveItems() async throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [FakeProviderProtocol.self]
+        let hosted = HostedSync(session: URLSession(configuration: configuration))
+        let config = HostedConfig(kind: .theOldReader, baseURL: "https://theoldreader.com",
+                                  username: "", token: "tok")
+        var stream = #"{"items":[{"id":"item1","title":"A","canonical":[{"href":"https://x.example/one"}],"categories":[]},{"id":"item2","title":"B","canonical":[{"href":"https://x.example/two"}],"categories":[]}]}"#
+        FakeProviderProtocol.reset()
+        defer { FakeProviderProtocol.reset() }
+        FakeProviderProtocol.handler = { request, _ in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/subscription/list") {
+                return (200, Data(#"{"subscriptions":[{"id":"feed1","title":"F","url":"https://x.example/feed","categories":[]}]}"#.utf8))
+            }
+            return (200, Data(stream.utf8))
+        }
+
+        let firstSync = try await hosted.sync(config: config, in: context)
+        XCTAssertEqual(firstSync, 2)
+        let feed = try XCTUnwrap(context.fetch(FetchDescriptor<Feed>()).first)
+        let doomed = try XCTUnwrap(feed.articles.first { $0.id == "greader:theOldReader:item1" })
+        // A queued hosted change dies with the article row.
+        doomed.pendingHostedRead = true
+        try context.save()
+        UserDefaults.standard.set("permanent", forKey: "deleteBehavior")
+        LibraryStore().deleteArticle(doomed, in: context)
+
+        // Same item again, and the live item read and starred on the
+        // server: the deleted one stays out with no write sent for it,
+        // the live one reconciles.
+        stream = #"{"items":[{"id":"item1","title":"A","canonical":[{"href":"https://x.example/one"}],"categories":[]},{"id":"item2","title":"B","canonical":[{"href":"https://x.example/two"}],"categories":["user/-/state/com.google/read","user/-/state/com.google/starred"]}]}"#
+        FakeProviderProtocol.recorded = []
+        let secondSync = try await hosted.sync(config: config, in: context)
+        XCTAssertEqual(secondSync, 0)
+        XCTAssertEqual(feed.articles.map(\.id), ["greader:theOldReader:item2"])
+        XCTAssertTrue(try XCTUnwrap(feed.articles.first).isRead)
+        XCTAssertTrue(try XCTUnwrap(feed.articles.first).isFavorite)
+        XCTAssertFalse(FakeProviderProtocol.recorded.contains {
+            $0.request.url?.path.hasSuffix("/edit-tag") == true
+        })
+
+        // Upstream id change under the same link: still suppressed.
+        stream = #"{"items":[{"id":"item9","title":"A","canonical":[{"href":"https://x.example/one"}],"categories":[]},{"id":"item2","title":"B","canonical":[{"href":"https://x.example/two"}],"categories":["user/-/state/com.google/read","user/-/state/com.google/starred"]}]}"#
+        let thirdSync = try await hosted.sync(config: config, in: context)
+        XCTAssertEqual(thirdSync, 0)
+        XCTAssertEqual(feed.articles.map(\.id), ["greader:theOldReader:item2"])
     }
 }
 

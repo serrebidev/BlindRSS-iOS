@@ -82,6 +82,14 @@ final class Article {
     /// Local filename in Documents/Downloads once the media is downloaded.
     var localFileName: String?
     var openedAt: Date?
+    /// Durable hosted outbox (#7): the read/favorite value this device
+    /// still owes the provider, or nil when nothing is owed. Optional
+    /// additions, so SwiftData migrates existing stores lightly. The
+    /// local isRead/isFavorite already shows the value; refresh must
+    /// not overwrite a field that is still pending, and a failed push
+    /// simply leaves it set for the next attempt.
+    var pendingHostedRead: Bool?
+    var pendingHostedFavorite: Bool?
 
     var feed: Feed?
 
@@ -109,6 +117,10 @@ final class Article {
     }
 
     var hasMedia: Bool { !(mediaURL ?? "").isEmpty }
+
+    /// Mirrored from a hosted account (Providers.swift id prefixes), so
+    /// read and favorite changes are owed to that provider (#7).
+    var isHosted: Bool { id.hasPrefix("miniflux:") || id.hasPrefix("greader:") }
 }
 
 /// Desktop table: categories (id, title). Flat in Phase 1; the desktop local
