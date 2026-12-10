@@ -117,9 +117,11 @@ enum YouTubeService {
             }
             scored.append(entry)
         }
+        // `Bool` is not `Comparable`, so the ASR flag rides along as
+        // 0/1 (authored before automatic, matching the old ordering).
         let sorted = scored.sorted {
-            ($0.tier, $0.preferredIndex, $0.score, $0.track.isASR, $0.order)
-                < ($1.tier, $1.preferredIndex, $1.score, $1.track.isASR, $1.order)
+            ($0.tier, $0.preferredIndex, $0.score, $0.track.isASR ? 1 : 0, $0.order)
+                < ($1.tier, $1.preferredIndex, $1.score, $1.track.isASR ? 1 : 0, $1.order)
         }
         var seenURLs = Set<String>()
         return sorted.compactMap { seenURLs.insert($0.track.baseURL).inserted ? $0.track : nil }

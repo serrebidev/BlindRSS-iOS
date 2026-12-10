@@ -11,7 +11,7 @@ import Foundation
 /// iOS (playback duration lives in PlaybackState), and desktop's
 /// description field would need an HTML strip of every article on
 /// every comparison, so neither is offered.
-enum ArticleSortField: String, CaseIterable, Identifiable {
+enum ArticleSortField: String, CaseIterable, Identifiable, Codable {
     case date
     case title
     case feed
@@ -35,7 +35,7 @@ enum ArticleSortField: String, CaseIterable, Identifiable {
 /// Sort direction. The default is descending, which for dates is the
 /// newest-first order every list already used before this preference
 /// existed, so nothing changes until the user picks something else.
-enum ArticleSortDirection: String, CaseIterable, Identifiable {
+enum ArticleSortDirection: String, CaseIterable, Identifiable, Codable {
     case ascending
     case descending
 

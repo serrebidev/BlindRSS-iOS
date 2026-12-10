@@ -235,7 +235,7 @@ enum DiscoverQuery {
 
 /// One source's search outcome, success or labelled failure, so a failed
 /// directory never loses the other directories' results (#19).
-struct SourceFailure: Identifiable, Equatable, Sendable {
+struct SourceFailure: Identifiable, Equatable, Sendable, Error {
     var source: DiscoverSource
     var message: String
     var id: String { source.rawValue }

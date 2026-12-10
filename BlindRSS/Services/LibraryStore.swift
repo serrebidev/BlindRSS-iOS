@@ -869,8 +869,10 @@ final class LibraryStore {
         }
         guard !parsed.isEmpty else { return 0 }
         // Re-check after the await: an explicit chapters load may have
-        // landed meanwhile, and it always wins.
-        var descriptor = FetchDescriptor<Article>(predicate: #Predicate { $0.id == article.id })
+        // landed meanwhile, and it always wins. Capture the plain id:
+        // #Predicate cannot read a property off a captured model object.
+        let articleID = article.id
+        var descriptor = FetchDescriptor<Article>(predicate: #Predicate { $0.id == articleID })
         descriptor.fetchLimit = 1
         guard let current = (try? context.fetch(descriptor))?.first,
               current.chapters.isEmpty, current.chapterURL == nil else { return 0 }
