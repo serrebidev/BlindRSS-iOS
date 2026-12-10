@@ -245,6 +245,15 @@ enum YouTubeTVAuth {
         var title: String
     }
 
+    /// The one channel-id validation (audit 3300 finding 4):
+    /// exactly 24 characters, `UC` prefix, letters, digits, `-`,
+    /// `_`. Parsing, feed-URL recognition, and playlist mapping
+    /// all use this, so a malformed id is never half-recognised.
+    static func isValidChannelID(_ id: String) -> Bool {
+        id.hasPrefix("UC") && id.count == 24
+            && id.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+    }
+
     /// `[(channel_id, title)]` from a TV ``FEchannels`` browse
     /// response (desktop parse_channels): tile renderers whose
     /// content type is a channel, in document order, first title
@@ -257,7 +266,7 @@ enum YouTubeTVAuth {
             if let dict = value as? [String: Any] {
                 if let tile = dict["tileRenderer"] as? [String: Any],
                    (tile["contentType"] as? String) == "TILE_CONTENT_TYPE_CHANNEL",
-                   let cid = tile["contentId"] as? String, cid.hasPrefix("UC"), cid.count > 10 {
+                   let cid = tile["contentId"] as? String, isValidChannelID(cid) {
                     if found[cid] == nil {
                         let metadata = tile["metadata"] as? [String: Any]
                         let renderer = metadata?["tileMetadataRenderer"] as? [String: Any]

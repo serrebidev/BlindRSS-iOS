@@ -235,6 +235,10 @@ struct ContentView: View {
         let feeds = (try? context.fetch(FetchDescriptor<Feed>())) ?? []
         guard !feeds.isEmpty else {
             LibraryStore.lastRefreshAll = Date()
+            // An empty library can still bootstrap from opt-in
+            // YouTube sync (audit 3300 finding 5); syncIfDue
+            // itself checks enabled, signed in, and due.
+            await YouTubeLibrarySync.syncIfDue(in: context)
             return
         }
         // Unstructured on purpose: leaving the app cancels the loop, and a

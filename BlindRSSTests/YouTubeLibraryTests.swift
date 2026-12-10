@@ -326,5 +326,162 @@ final class YouTubeLibraryTests: XCTestCase {
         XCTAssertEqual(feed.articles.count, 0)
         XCTAssertFalse(YouTubeBackfill.status(feedID: feed.id).isEmpty)
     }
+
+    // MARK: Audit 3300 findings 2-5
+
+    /// Finding 4: one exact channel-id validation everywhere,
+    /// and an exact host check (no substring look-alikes).
+    func testChannelIDValidationUnifiedAndExactHost() {
+        XCTAssertTrue(YouTubeTVAuth.isValidChannelID(channelA))
+        XCTAssertFalse(YouTubeTVAuth.isValidChannelID("UC" + String(repeating: "a", count: 21)))
+        XCTAssertFalse(YouTubeTVAuth.isValidChannelID("UC" + String(repeating: "a", count: 23)))
+        XCTAssertFalse(YouTubeTVAuth.isValidChannelID("UC" + String(repeating: "a", count: 21) + "!"))
+        XCTAssertFalse(YouTubeTVAuth.isValidChannelID("UU" + String(repeating: "a", count: 22)))
+        // Parsing rejects the malformed id the old >10 rule took.
+        let json = """
+        {"contents":[
+          {"tileRenderer":{"contentType":"TILE_CONTENT_TYPE_CHANNEL","contentId":"UCaaaaaaaaa",
+            "metadata":{"tileMetadataRenderer":{"title":{"simpleText":"Short"}}}}},
+          {"tileRenderer":{"contentType":"TILE_CONTENT_TYPE_CHANNEL","contentId":"\(channelA)",
+            "metadata":{"tileMetadataRenderer":{"title":{"simpleText":"Channel A"}}}}}
+        ]}
+        """
+        XCTAssertEqual(YouTubeTVAuth.parseSubscribedChannels(Data(json.utf8)).map(\.channelID), [channelA])
+        // Look-alike hosts never read as YouTube channel feeds.
+        for host in ["youtube.com.evil.example", "notyoutube.com", "evil-youtube.com"] {
+            let url = "https://\(host)/feeds/videos.xml?channel_id=\(channelA)"
+            XCTAssertNil(YouTubeLibrarySync.channelID(fromFeedURL: url), host)
+            XCTAssertFalse(YouTubeLibrarySync.isExactYouTubeHost(host), host)
+        }
+        XCTAssertTrue(YouTubeLibrarySync.isExactYouTubeHost("www.youtube.com"))
+        XCTAssertTrue(YouTubeLibrarySync.isExactYouTubeHost("youtube.com"))
+        XCTAssertNil(YouTubeBackfill.uploadsPlaylistID(channelID: "UC" + String(repeating: "a", count: 21) + "!"))
+    }
+
+    /// Finding 2: a failed attempt backs off for the full
+    /// interval instead of being due again immediately.
+    func testSyncSettingsFailureBackoff() {
+        YouTubeSyncSettings.isEnabled = true
+        let now = Date()
+        YouTubeSyncSettings.recordFailure("boom", at: now)
+        XCTAssertEqual(YouTubeSyncSettings.lastAttemptAt, now)
+        XCTAssertFalse(YouTubeSyncSettings.isDue(now: now))
+        XCTAssertFalse(YouTubeSyncSettings.isDue(now: now.addingTimeInterval(YouTubeSyncSettings.intervalSeconds - 1)))
+        XCTAssertTrue(YouTubeSyncSettings.isDue(now: now.addingTimeInterval(YouTubeSyncSettings.intervalSeconds + 1)))
+        YouTubeSyncSettings.recordSuccess("ok", at: now)
+        XCTAssertNil(YouTubeSyncSettings.lastAttemptAt, "success clears the failure stamp")
+        XCTAssertFalse(YouTubeSyncSettings.isDue(now: now))
+        YouTubeSyncSettings.rememberReadRecommendationIDs(["vid00000001"])
+        YouTubeSyncSettings.clearAccountData()
+        XCTAssertNil(YouTubeSyncSettings.lastAttemptAt)
+        XCTAssertTrue(YouTubeSyncSettings.rememberedReadRecommendationIDs.isEmpty)
+    }
+
+    func testRememberedReadIDsAreBounded() {
+        let ids = (0..<600).map { String(format: "vid%08d", $0) }
+        YouTubeSyncSettings.rememberedReadRecommendationIDs = ids
+        let stored = YouTubeSyncSettings.rememberedReadRecommendationIDs
+        XCTAssertEqual(stored.count, YouTubeSyncSettings.maxRememberedReadIDs)
+        XCTAssertEqual(stored.first, "vid00000100")
+        XCTAssertEqual(stored.last, "vid00000599")
+    }
+
+    /// Finding 3: read recommendations survive leaving the
+    /// current page (retained read rows), and a read id pruned
+    /// past the retention cap returns read when recommended again.
+    @MainActor
+    func testRecommendationsReadPersistsAcrossSnapshots() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let feed = YouTubeLibrarySync.ensureRecommendationsFeed(in: context)
+        YouTubeLibrarySync.mergeRecommendations(
+            videos: [video("aaaaaaaaaaa"), video("bbbbbbbbbbb")], into: feed, in: context)
+        try context.save()
+        for article in feed.articles { article.isRead = true }
+        try context.save()
+
+        // Both leave the page: retained as read rows, none pruned.
+        let second = YouTubeLibrarySync.mergeRecommendations(
+            videos: [video("ccccccccccc")], into: feed, in: context)
+        XCTAssertEqual(second.pruned, 0)
+        XCTAssertTrue(feed.articles.contains { $0.id.hasSuffix("yt:video:aaaaaaaaaaa") && $0.isRead })
+
+        // With a retention cap of 1, the older read row prunes
+        // into the bounded remembered set...
+        let third = YouTubeLibrarySync.mergeRecommendations(
+            videos: [video("ddddddddddd")], into: feed, in: context, maxRetainedRead: 1)
+        // The unread ccc prunes as before and the older read row
+        // prunes past the retention cap of 1 (aaa retained).
+        XCTAssertEqual(third.pruned, 2)
+        XCTAssertTrue(YouTubeSyncSettings.rememberedReadRecommendationIDs.contains("bbbbbbbbbbb"))
+        try context.save()
+
+        // ...and returns read when recommended again.
+        YouTubeLibrarySync.mergeRecommendations(
+            videos: [video("bbbbbbbbbbb")], into: feed, in: context, maxRetainedRead: 1)
+        let revived = try XCTUnwrap(feed.articles.first { $0.id.hasSuffix("yt:video:bbbbbbbbbbb") })
+        XCTAssertTrue(revived.isRead, "remembered read state survives pruning")
+    }
+
+    /// Finding 5 (cap): more new channels than one sync may add
+    /// is reported as incomplete with a named remainder.
+    func testSyncOutcomeMessageCapIsHonest() {
+        let capped = YouTubeLibrarySync.syncOutcomeMessage(
+            added: 100, failed: 0, remaining: 25, recommendationsAdded: 3,
+            recommendationsMessage: "", category: "YouTube")
+        XCTAssertFalse(capped.succeeded)
+        XCTAssertTrue(capped.message.hasPrefix("YouTube sync incomplete."))
+        XCTAssertTrue(capped.message.contains("25 more channels remain"))
+        XCTAssertTrue(capped.message.contains("next YouTube sync"))
+
+        let done = YouTubeLibrarySync.syncOutcomeMessage(
+            added: 2, failed: 0, remaining: 0, recommendationsAdded: 1,
+            recommendationsMessage: "", category: "YouTube")
+        XCTAssertTrue(done.succeeded)
+        XCTAssertTrue(done.message.hasPrefix("YouTube sync complete."))
+    }
+
+    /// Finding 1: the quiet local-only add never routes to a
+    /// signed-in hosted provider and lands as an ordinary feed.
+    @MainActor
+    func testLocalOnlyQuietAddBypassesHostedProvider() async throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        FakeProviderProtocol.reset()
+        defer { FakeProviderProtocol.reset() }
+        let xml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel><title>Channel A</title><link>https://www.youtube.com</link>
+        <item><title>Video One</title><link>https://www.youtube.com/watch?v=aaaaaaaaaaa</link>
+        <guid>yt:video:aaaaaaaaaaa</guid></item></channel></rss>
+        """
+        FakeProviderProtocol.handler = { request, _ in
+            if request.url?.host == "rss.example.com" {
+                return (500, Data("hosted must not be called".utf8))
+            }
+            return (200, Data(xml.utf8))
+        }
+        let config = HostedConfig(kind: .miniflux, baseURL: "https://rss.example.com",
+                                  username: "", token: "tok")
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [FakeProviderProtocol.self]
+        let store = LibraryStore(session: URLSession(configuration: configuration),
+                                 hostedConfig: { config })
+        let feedURL = YouTubeLibrarySync.channelFeedURL(channelID: channelA)
+        let feed = try await store.addFeed(urlString: feedURL, category: "YouTube",
+                                           quiet: true, localOnly: true, in: context)
+        XCTAssertEqual(feed.id, feedURL)
+        XCTAssertFalse(feed.isHosted, "synced channel feeds stay local even when signed in hosted")
+        XCTAssertEqual(feed.category, "YouTube")
+        XCTAssertEqual(feed.articles.count, 1)
+        XCTAssertFalse(FakeProviderProtocol.recorded.contains {
+            $0.request.url?.host == "rss.example.com"
+        }, "no request reached the hosted provider")
+        // Re-adding quietly reuses the local feed without error.
+        let again = try await store.addFeed(urlString: feedURL, category: "YouTube",
+                                            quiet: true, localOnly: true, in: context)
+        XCTAssertEqual(again.id, feedURL)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<Feed>()), 1)
+    }
 }
 

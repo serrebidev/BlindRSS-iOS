@@ -1017,9 +1017,11 @@ final class ParityFeatureTests: XCTestCase {
     }
 
     func testYouTubeChannelPageExtraction() {
-        let html = "<script>var x = {\"channelId\":\"UCabcdefghij1234567890\",\"other\":1};</script>"
+        // Exactly 24 chars: the shared channel-id validation
+        // (audit 3300 finding 4) rejects shorter ids.
+        let html = "<script>var x = {\"channelId\":\"UCabcdefghij123456789012\",\"other\":1};</script>"
         XCTAssertEqual(SocialResolver.channelFeedURL(fromChannelPageHTML: html),
-                       "https://www.youtube.com/feeds/videos.xml?channel_id=UCabcdefghij1234567890")
+                       "https://www.youtube.com/feeds/videos.xml?channel_id=UCabcdefghij123456789012")
     }
 
     // MARK: YouTube transcript
@@ -2687,8 +2689,11 @@ final class RoutedFakeProviderProtocol: URLProtocol {
 final class HostedSubscriptionTests: XCTestCase {
     @MainActor
     private func makeStore(_ config: HostedConfig?) -> (LibraryStore, ModelContainer, ModelContext) {
+        // DeletedArticle registered (b5be342 merge resolution):
+        // unsubscribe and sync-prune paths delete tombstones with
+        // their feed, which this container must be able to store.
         let container = try! ModelContainer(for: Feed.self, Article.self, Chapter.self,
-                                            DeletedArticle.self,
+                                            DeletedArticle.self, FilterRule.self,
                                             configurations: ModelConfiguration(isStoredInMemoryOnly: true))
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [FakeProviderProtocol.self]
@@ -2808,6 +2813,11 @@ final class HostedSubscriptionTests: XCTestCase {
         let article = Article(id: "miniflux:70", title: "One", url: "https://a.example/1", content: "", feed: feed)
         feed.articles.append(article)
         context.insert(article)
+        // A tombstone scoped to this feed: kept while the remote
+        // unsubscribe is refused, removed with the feed on success
+        // (b5be342 merge resolution).
+        let deleted = Article(id: "miniflux:71", title: "Gone", url: "https://a.example/2", content: "", feed: feed)
+        context.insert(DeletedArticle(feedID: feed.id, article: deleted))
         try context.save()
 
         FakeProviderProtocol.responder = { _ in (500, Data()) }
@@ -2815,6 +2825,8 @@ final class HostedSubscriptionTests: XCTestCase {
         XCTAssertFalse(refused)
         XCTAssertEqual(try context.fetchCount(FetchDescriptor<Feed>()), 1)
         XCTAssertEqual(try context.fetchCount(FetchDescriptor<Article>()), 1)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<DeletedArticle>()), 1,
+                       "a refused unsubscribe keeps the feed's tombstones")
 
         FakeProviderProtocol.responder = { request in
             XCTAssertEqual(request.httpMethod, "DELETE")
@@ -2824,6 +2836,8 @@ final class HostedSubscriptionTests: XCTestCase {
         let removed = await store.removeFeed(feed, in: context)
         XCTAssertTrue(removed)
         XCTAssertEqual(try context.fetchCount(FetchDescriptor<Feed>()), 0)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<DeletedArticle>()), 0,
+                       "a confirmed unsubscribe removes tombstones with the feed")
     }
 
     @MainActor
@@ -2890,6 +2904,15 @@ final class HostedSubscriptionTests: XCTestCase {
         favorite.articles.append(starred)
         context.insert(starred)
         try context.save()
+        // Tombstones for the pruned feed and a kept feed: the
+        // pruned feed's go with it, the kept feed's stay
+        // (b5be342 merge resolution; needs DeletedArticle in
+        // the subscription test container).
+        let goneDeleted = Article(id: "miniflux:990", title: "Gone Del", url: "https://gone.example/1", content: "", feed: gone)
+        context.insert(DeletedArticle(feedID: gone.id, article: goneDeleted))
+        let keptDeleted = Article(id: "miniflux:70", title: "Kept Del", url: "https://a.example/1", content: "", feed: kept)
+        context.insert(DeletedArticle(feedID: kept.id, article: keptDeleted))
+        try context.save()
 
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [FakeProviderProtocol.self]
@@ -2905,6 +2928,9 @@ final class HostedSubscriptionTests: XCTestCase {
         XCTAssertEqual(ids, ["miniflux:7", "miniflux:98", "https://local.example/feed", "greader:bazqux:feed/x"])
         XCTAssertEqual(kept.title, "Server")
         XCTAssertEqual(kept.category, "Tech")
+        let tombstoneFeedIDs = Set(try context.fetch(FetchDescriptor<DeletedArticle>()).map(\.feedID))
+        XCTAssertEqual(tombstoneFeedIDs, ["miniflux:7"],
+                       "server-pruned feeds drop their tombstones; kept feeds keep theirs")
 
         // An empty list is not evidence the whole library went away.
         FakeProviderProtocol.responder = { request in

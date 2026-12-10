@@ -40,7 +40,7 @@ enum YouTubeBackfill {
     /// The uploads-playlist id for a channel id (`UU` + the
     /// channel id without its `UC` prefix).
     nonisolated static func uploadsPlaylistID(channelID: String) -> String? {
-        guard channelID.hasPrefix("UC"), channelID.count == 24 else { return nil }
+        guard YouTubeTVAuth.isValidChannelID(channelID) else { return nil }
         return "UU" + String(channelID.dropFirst(2))
     }
 
@@ -52,7 +52,7 @@ enum YouTubeBackfill {
             return channelID
         }
         guard let url = URL(string: raw),
-              url.host?.lowercased().contains("youtube.com") == true,
+              YouTubeLibrarySync.isExactYouTubeHost(url.host),
               url.path.lowercased() == "/feeds/videos.xml",
               let playlistID = URLComponents(url: url, resolvingAgainstBaseURL: false)?
                 .queryItems?.first(where: { $0.name == "playlist_id" })?.value,

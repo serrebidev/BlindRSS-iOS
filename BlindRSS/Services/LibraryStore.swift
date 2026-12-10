@@ -40,7 +40,14 @@ final class LibraryStore {
 
     // MARK: Feeds
 
+    /// `localOnly` keeps the feed on this device even when a hosted
+    /// account is signed in (YouTube subscription sync, audit 3300
+    /// finding 1: synced channels are ordinary local feeds, never
+    /// subscriptions created on the hosted server). `quiet`
+    /// suppresses the per-feed VoiceOver announcements, for the
+    /// same bulk path and for every periodic caller.
     func addFeed(urlString: String, category: String = Category.uncategorized,
+                 quiet: Bool = false, localOnly: Bool = false,
                  in context: ModelContext) async throws -> Feed {
         var target = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         // Desktop subscribing resolves social page URLs to their native
@@ -66,22 +73,25 @@ final class LibraryStore {
         let trimmed = category.trimmingCharacters(in: .whitespacesAndNewlines)
         let selected = trimmed.isEmpty ? "" : CategoryPath.normalized(trimmed)
         if let existing = try context.fetch(lookup).first {
-            return try await reuseSubscription(existing, category: selected, in: context)
+            return try await reuseSubscription(existing, category: selected, quiet: quiet, in: context)
         }
         // An active hosted account owns new subscriptions (#8): the
         // server subscribes first and the mirror comes from its answer,
         // so a feed never exists only on this device and the next sync
         // cannot duplicate it under a local id. A remote failure throws
-        // with nothing added.
-        if let config = hostedConfig() {
+        // with nothing added. `localOnly` callers (YouTube sync,
+        // audit 3300) skip the server entirely.
+        if !localOnly, let config = hostedConfig() {
             let feed = try await HostedSync(session: session)
                 .subscribe(urlString: key, category: selected, config: config, in: context)
-            Announcer.announce("Subscribed to \(feed.title) on \(config.kind.title). \(feed.articles.count) articles.")
+            if !quiet {
+                Announcer.announce("Subscribed to \(feed.title) on \(config.kind.title). \(feed.articles.count) articles.")
+            }
             return feed
         }
         let parsed = try await fetchFeed(at: url)
         if let existing = try context.fetch(lookup).first {
-            return try await reuseSubscription(existing, category: selected, in: context)
+            return try await reuseSubscription(existing, category: selected, quiet: quiet, in: context)
         }
         let feed = Feed(id: url.absoluteString, url: url.absoluteString,
                         title: parsed.title, category: selected.isEmpty ? Category.uncategorized : selected,
@@ -90,15 +100,17 @@ final class LibraryStore {
         context.insert(feed)
         merge(entries: parsed.entries, into: feed, in: context)
         try context.save()
-        Announcer.announce("Subscribed to \(feed.title). \(parsed.entries.count) articles.")
+        if !quiet {
+            Announcer.announce("Subscribed to \(feed.title). \(parsed.entries.count) articles.")
+        }
         return feed
     }
 
-    private func reuseSubscription(_ feed: Feed, category: String, in context: ModelContext) async throws -> Feed {
+    private func reuseSubscription(_ feed: Feed, category: String, quiet: Bool = false, in context: ModelContext) async throws -> Feed {
         if !category.isEmpty, category != Category.uncategorized, feed.category != category {
             try await updateFeed(feed, title: feed.title, category: category, in: context)
-            Announcer.announce("Moved \(feed.title) to \(feed.category).")
-        } else {
+            if !quiet { Announcer.announce("Moved \(feed.title) to \(feed.category).") }
+        } else if !quiet {
             Announcer.announce("Already subscribed to \(feed.title).")
         }
         return feed
