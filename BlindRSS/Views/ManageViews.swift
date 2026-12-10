@@ -357,7 +357,14 @@ struct PodcastArchiveView: View {
     @Environment(\.modelContext) private var context
     @State private var store = LibraryStore()
     @State private var filter = ""
+    /// Bumped after a recovery run so the status section re-reads.
+    @State private var statusRevision = 0
     @Bindable var feed: Feed
+
+    private var archiveStatus: PodcastArchiveStatus {
+        _ = statusRevision
+        return PodcastArchiveStatusStore.load(feedID: feed.id)
+    }
 
     private var episodes: [Article] {
         feed.articles.filter { $0.hasMedia }
@@ -368,10 +375,29 @@ struct PodcastArchiveView: View {
     var body: some View {
         List {
             Section {
-                Button("Rescan Archive") {
-                    Task { await store.recoverArchive(feed: feed, in: context) }
+                Text(archiveStatus.spokenSummary)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Archive recovery status")
+                    .accessibilityValue(archiveStatus.spokenSummary)
+                    .accessibilityHint("When recovery last ran, how many episodes it recovered, and any last error.")
+                Button("Recover Now") {
+                    Task {
+                        await store.recoverArchive(feed: feed, in: context)
+                        statusRevision += 1
+                    }
                 }
-                .accessibilityHint("Recovers older episodes from the Wayback Machine.")
+                .accessibilityLabel("Recover Now")
+                .accessibilityHint("Scans archived feed snapshots now and adds older episodes, marked read.")
+                if archiveStatus.lastError != nil {
+                    Button("Retry Archive Recovery") {
+                        Task {
+                            await store.recoverArchive(feed: feed, in: context)
+                            statusRevision += 1
+                        }
+                    }
+                    .accessibilityLabel("Retry Archive Recovery")
+                    .accessibilityHint("Tries archive recovery again after the last error.")
+                }
                 Button("Download All") {
                     Task {
                         for episode in episodes where episode.localFileName == nil {

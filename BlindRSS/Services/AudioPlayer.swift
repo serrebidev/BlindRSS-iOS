@@ -65,6 +65,12 @@ final class AudioPlayer {
     /// provider returns (saved position, duration); saver persists progress.
     var resumeProvider: ((String) -> (position: TimeInterval, duration: TimeInterval?)?)?
     var positionSaver: ((String, TimeInterval, TimeInterval?, Bool, String?) -> Void)?
+    /// Embedded-chapter loader (#16), wired by the app like the
+    /// resume/saver closures above: called when an article with no
+    /// chapters starts playing, so ID3/M4A embedded chapters can join
+    /// the existing chapter controls. Explicit chapters always win;
+    /// the loader itself enforces that.
+    var embeddedChapterLoader: ((Article) -> Void)?
     /// Sleep timer: stops playback after this many seconds, if set.
     var sleepTimerSeconds: TimeInterval? {
         didSet { scheduleSleepTimer() }
@@ -230,6 +236,7 @@ final class AudioPlayer {
     private func playURL(_ url: URL, article: Article, resumeAt: TimeInterval = 0) {
         currentArticle = article
         currentTitle = article.title
+        if article.chapters.isEmpty { embeddedChapterLoader?(article) }
         // Segments belong to one item; the reader sets the new item's
         // after starting a YouTube stream.
         sponsorSegments = []
