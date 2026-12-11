@@ -362,7 +362,12 @@ final class YouTubeLibraryTests: XCTestCase {
     /// interval instead of being due again immediately.
     func testSyncSettingsFailureBackoff() {
         YouTubeSyncSettings.isEnabled = true
-        let now = Date()
+        // A whole second, not Date(): the stamp round-trips through
+        // UserDefaults as a Double of seconds since 1970, and that
+        // conversion loses sub-microsecond precision against Date's
+        // 2001 reference, so exact equality with a live clock date
+        // fails about half the time.
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
         YouTubeSyncSettings.recordFailure("boom", at: now)
         XCTAssertEqual(YouTubeSyncSettings.lastAttemptAt, now)
         XCTAssertFalse(YouTubeSyncSettings.isDue(now: now))

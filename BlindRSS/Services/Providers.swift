@@ -461,6 +461,28 @@ final class HostedSync {
     /// Automatic refreshes stay silent; LibraryStore speaks the total.
     var quiet = false
 
+    /// The Inoreader config a refresh produced, keyed by the app id
+    /// and the refresh token the caller originally passed. Callers
+    /// hold one HostedConfig for a whole sync, so without this every
+    /// request after the first re-refreshed with the superseded
+    /// refresh token -- which a provider that rotates refresh tokens
+    /// may reject outright -- and an expired token cost one token
+    /// call per request instead of one per sync (#6).
+    private var inoreaderRefreshCache:
+        (appID: String, sourceRefreshToken: String, config: HostedConfig)?
+
+    /// The cached refreshed config for this caller's config, when
+    /// one refresh already answered it (matched by the original or
+    /// the rotated refresh token, never across app ids).
+    private func cachedInoreaderConfig(for config: HostedConfig) -> HostedConfig? {
+        guard let cache = inoreaderRefreshCache,
+              cache.appID == config.inoreaderAppID,
+              (cache.sourceRefreshToken == config.inoreaderRefreshToken
+                || cache.config.inoreaderRefreshToken == config.inoreaderRefreshToken)
+        else { return nil }
+        return cache.config
+    }
+
     private func announce(_ message: String) {
         if !quiet { Announcer.announce(message) }
     }
@@ -1659,24 +1681,34 @@ final class HostedSync {
     private func perform(config: HostedConfig, path: String, method: String,
                          json: [String: Any]? = nil,
                          form: [(String, String)]? = nil) async throws -> Data {
-        var effective = config
+        // A refresh earlier in this sync already answered this
+        // config: reuse its tokens instead of refreshing again with
+        // the superseded refresh token (#6).
+        var effective = Self.usesInoreaderOAuth(config)
+            ? (cachedInoreaderConfig(for: config) ?? config) : config
         var refreshed = false
         // Inoreader OAuth (#6): a token past its expiry is refreshed
         // before the request goes out, so syncs do not fail on a
         // schedule the provider set.
-        if Self.usesInoreaderOAuth(config), !config.inoreaderRefreshToken.isEmpty,
-           Self.inoreaderTokenIsStale(config) {
-            effective = try await refreshedInoreaderConfig(config)
+        if Self.usesInoreaderOAuth(effective), !effective.inoreaderRefreshToken.isEmpty,
+           Self.inoreaderTokenIsStale(effective) {
+            effective = try await refreshedInoreaderConfig(effective)
+            inoreaderRefreshCache = (config.inoreaderAppID,
+                                     config.inoreaderRefreshToken, effective)
             refreshed = true
         }
         do {
             return try await rawPerform(config: effective, path: path, method: method,
                                         json: json, form: form)
         } catch LibraryError.httpStatus(let status) where status == 401 && !refreshed
-            && Self.usesInoreaderOAuth(config) && !config.inoreaderRefreshToken.isEmpty {
+            && Self.usesInoreaderOAuth(effective) && !effective.inoreaderRefreshToken.isEmpty {
             // Refresh exactly once and retry exactly once (#6): a
-            // second 401 is the provider's answer, not a loop.
-            let refreshedConfig = try await refreshedInoreaderConfig(config)
+            // second 401 is the provider's answer, not a loop. The
+            // effective config is refreshed, so a cached config
+            // spends its rotated refresh token, not the original.
+            let refreshedConfig = try await refreshedInoreaderConfig(effective)
+            inoreaderRefreshCache = (config.inoreaderAppID,
+                                     config.inoreaderRefreshToken, refreshedConfig)
             return try await rawPerform(config: refreshedConfig, path: path, method: method,
                                         json: json, form: form)
         }

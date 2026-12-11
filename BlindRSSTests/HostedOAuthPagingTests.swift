@@ -182,9 +182,17 @@ final class HostedOAuthPagingTests: XCTestCase {
         XCTAssertEqual(listRequests.last?.value(forHTTPHeaderField: "Authorization"), "Bearer newtok")
         XCTAssertEqual(listRequests.last?.value(forHTTPHeaderField: "AppId"), "appid")
         XCTAssertEqual(listRequests.last?.value(forHTTPHeaderField: "AppKey"), "appkey")
-        // The rotated tokens are stored for the next sync.
-        XCTAssertEqual(HostedTokenStore.read(), "newtok")
-        XCTAssertEqual(InoreaderCredentialStore.refreshToken, "rtok2")
+        // The rotated tokens are stored for the next sync. The CI
+        // test host is built CODE_SIGNING_ALLOWED=NO, and an
+        // unsigned host has no Keychain access (SecItemAdd answers
+        // errSecMissingEntitlement), so storage is asserted only
+        // where a probe write proves the Keychain usable; the
+        // refresh and retry above are asserted either way.
+        if HostedTokenStore.write("keychain-probe", account: "keychainProbe") {
+            HostedTokenStore.clear(account: "keychainProbe")
+            XCTAssertEqual(HostedTokenStore.read(), "newtok")
+            XCTAssertEqual(InoreaderCredentialStore.refreshToken, "rtok2")
+        }
     }
 
     @MainActor
