@@ -259,6 +259,9 @@ final class RSSLogTests: XCTestCase {
         try context.save()
 
         await store.refreshAll(feeds: [feed], in: context, quiet: true)
+        // Let refresh's background archive task run while this
+        // test's in-memory container is still alive.
+        try? await Task.sleep(for: .milliseconds(100))
 
         let entries = log.entries()
         XCTAssertEqual(entries.count, 1)
@@ -313,6 +316,9 @@ extension RSSLogTests {
         try context.save()
 
         await store.refreshAll(feeds: feeds, in: context, quiet: true)
+        // Let refresh's background archive task run while this
+        // test's in-memory container is still alive.
+        try? await Task.sleep(for: .milliseconds(100))
 
         // Each feed row still knows it failed; the log holds the one
         // fact behind all five, counted.

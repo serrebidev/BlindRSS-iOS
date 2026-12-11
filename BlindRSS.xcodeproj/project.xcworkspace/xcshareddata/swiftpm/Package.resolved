@@ -1,0 +1,24 @@
+{
+  "originHash" : "417be69062005a4640cb580802fb00221531fb0ca36e8504ccffa8d0b479602c",
+  "pins" : [
+    {
+      "identity" : "google-cast-sdk",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/SRGSSR/google-cast-sdk.git",
+      "state" : {
+        "revision" : "887df6bfbae15e2887556a7268806649ead37fe9",
+        "version" : "4.8.6"
+      }
+    },
+    {
+      "identity" : "youtubekit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/alexeichhorn/YouTubeKit",
+      "state" : {
+        "revision" : "7618e15c0fe10c8b0aff86b7241cd90cbe447f35",
+        "version" : "0.4.12"
+      }
+    }
+  ],
+  "version" : 3
+}

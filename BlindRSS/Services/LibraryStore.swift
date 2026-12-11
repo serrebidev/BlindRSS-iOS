@@ -1169,6 +1169,10 @@ final class LibraryStore {
         var scanned = 0
         for feed in feeds {
             guard scanned < PodcastArchive.maxAutomaticFeedsPerRun else { break }
+            // This runs in a background task after refresh returns: a
+            // feed deleted meanwhile is detached, and reading its
+            // articles traps instead of answering.
+            guard feed.modelContext != nil else { continue }
             guard feed.articles.contains(where: { $0.hasMedia }) else { continue }
             guard PodcastArchiveStatusStore.isDue(feedID: feed.id) else { continue }
             _ = await recoverArchive(feed: feed, in: context, announceResult: false)
