@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.33
+
+The big parity release: hosted accounts, YouTube, podcasts, discussions and the library itself all grow up, with VoiceOver first throughout.
+
+- Hosted accounts: Inoreader OAuth sign-in with token refresh (bring your own Inoreader App ID and App Key, registered with the blindrss://inoreader/oauth redirect; pasted tokens still work). Load older articles from a hosted feed or account view a page at a time, without losing read or favorite state, and paging progress survives sync. Add, unsubscribe, rename and recategorize subscriptions on the server itself, with failures announced and your library left exactly as it was.
+- Library: permanently deleted articles stay deleted across refresh, hosted sync, archive recovery and relaunch. Nested categories keep their full path, so Tech / News and Video / News are different folders in the feed list and in OPML, with branch export. Back up and restore the whole local library through Files; secrets never enter the backup, so accounts sign in again after a restore. Sort articles by date, title, feed, author or read status in either direction. Individual article notifications with a configurable burst cap and summary. Discover gains source and locale controls, and one directory failing no longer hides the rest.
+- Reading: complete discussion threads for Reddit, Discourse, Lemmy, Groups.io, Google Groups and Google Help Community, with nesting depth announced, deleted parents kept in place, and a Jump to parent VoiceOver action. Automatic article translation into a target language you choose, original always one control away. YouTube gets language-matched captions with fallbacks, structured chapters, and comment threads with replies.
+- YouTube and podcasts: opt-in sync of your YouTube subscriptions into a chosen category as ordinary local feeds, recommendations as a normal feed with persistent state, and backfill of older channel uploads beyond the RSS window. Podcast back catalogs recover automatically from archive snapshots, arriving read and quiet; credentialed, tokenised or private feed URLs are never sent to the archive. Embedded MP3 and M4A chapters reach the player's chapter controls. Google Cast transport from the player, with confirmed handoff at your timestamp and downloads or protected episodes through a scoped temporary relay.
+- Verification note: app build and 344 unit tests, including fake-provider, fixture and privacy-gating tests, pass in the pipeline and on a local simulator. Real-account, real-device VoiceOver and physical Chromecast verification is still in progress, and the related issues stay open until it is done.
+
 ## 0.1.32
 
 - Hosted accounts stay in step both ways. Reading, marking unread, mark-all-read, favorites and opening an article now send the change to Miniflux, Inoreader, The Old Reader or BazQux in the background, and anything the server did not accept is kept and retried at the start of every sync instead of being lost. Refresh also brings server read and favorite changes back field by field, without overwriting a change you made here that is still waiting to go up.
