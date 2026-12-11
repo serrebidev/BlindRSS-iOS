@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.34
+
+Category rename and delete in Settings now change your hosted account too, not just this device.
+
+- With Miniflux, Inoreader, The Old Reader, or BazQux signed in, renaming a category renames the whole branch on the provider first and checks the provider's answer before anything changes here. Deleting a category asks first, keeps every feed, and moves its feeds to Uncategorized on the provider and on this device. Miniflux deletes a category together with its feeds, so BlindRSS moves every feed out first, including feeds this device has not mirrored, and only removes the category after a fresh feed list proves it is empty.
+- Failures are announced with exactly what happened. A refused, stale, or unverified change leaves your library as it was and restores the provider where it can, verified against a fresh subscription list for Google Reader providers. Categories holding feeds from an account that is not signed in are refused rather than changed locally, and hosted Uncategorized cannot be renamed or deleted from here; move its feeds one by one. Inoreader folder names cannot contain slashes, so nested category names are refused for Inoreader folders before anything is sent. Empty Google Reader folders with no subscriptions are not visible to the app and stay as they are. Local-only categories work exactly as before.
+- Verification note: the full unit test suite, including twelve new fake-provider tests for Miniflux, Inoreader, The Old Reader, and BazQux rename, delete, failure, and rollback paths, passes on a local iOS simulator at this exact version. A real-account round trip and a device VoiceOver pass have not been verified yet, and the hosted subscriptions issue stays open until they are.
+
 ## 0.1.33
 
 The big parity release: hosted accounts, YouTube, podcasts, discussions and the library itself all grow up, with VoiceOver first throughout.
