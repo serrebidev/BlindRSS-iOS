@@ -207,6 +207,174 @@ final class LibraryStore {
         return true
     }
 
+    // MARK: Category rename and delete
+
+    /// The signed-in account for a hosted category branch, or a
+    /// spoken refusal. Every hosted feed in the branch must belong
+    /// to that one account; another account (or no account) refuses
+    /// before any network use or local change, mixed local feeds
+    /// in the branch included.
+    private func hostedConfigForCategory(_ hostedFeeds: [Feed]) throws -> HostedConfig {
+        guard let config = hostedConfig() else {
+            throw HostedCategoryError.missingAccount
+        }
+        for feed in hostedFeeds where !feed.id.hasPrefix(HostedSync.accountPrefix(for: config)) {
+            throw HostedCategoryError.wrongAccount
+        }
+        guard !config.token.isEmpty else {
+            throw HostedSubscriptionError.missingToken(config.kind.title)
+        }
+        return config
+    }
+
+    private func categoryBranchFeeds(_ feeds: [Feed], branch: String) -> [Feed] {
+        feeds.filter { CategoryPath.contains(branch, CategoryPath.normalized($0.category)) }
+    }
+
+    /// Rewrites a renamed branch locally: descendant feeds, article
+    /// moves, and article labels keep their place under the new
+    /// path. Article moves and labels are local-only data, so they
+    /// are applied last, after any provider change has succeeded.
+    private func applyLocalCategoryRename(_ branch: String, to newName: String,
+                                          feeds: [Feed], articles: [Article]) {
+        for feed in feeds {
+            if let moved = CategoryPath.rewriting(CategoryPath.normalized(feed.category),
+                                                  from: branch, to: newName) {
+                feed.category = moved
+            }
+        }
+        for article in articles {
+            if let current = article.movedCategory,
+               let moved = CategoryPath.rewriting(current, from: branch, to: newName) {
+                article.movedCategory = moved
+            }
+            article.labels = article.labels.map {
+                CategoryPath.rewriting($0, from: branch, to: newName) ?? $0
+            }
+        }
+    }
+
+    /// Deletes a branch locally: its feeds return to
+    /// Uncategorized, and article moves and labels into the branch
+    /// are cleared. No feed is ever deleted here.
+    private func applyLocalCategoryDelete(_ branch: String, feeds: [Feed], articles: [Article]) {
+        for feed in feeds where CategoryPath.contains(branch, CategoryPath.normalized(feed.category)) {
+            feed.category = Category.uncategorized
+        }
+        for article in articles {
+            if let moved = article.movedCategory, CategoryPath.contains(branch, moved) {
+                article.movedCategory = nil
+                article.hiddenFromFeed = false
+            }
+            article.labels.removeAll { CategoryPath.contains(branch, $0) }
+        }
+    }
+
+    /// Renames a whole category branch by full path. With no
+    /// hosted feeds in the branch this is the established local
+    /// rewrite. With hosted feeds of the signed-in account, the
+    /// provider is renamed and verified first (see HostedSync)
+    /// and the local rewrite lands only after that succeeds; any
+    /// failure throws a spoken error with the local library
+    /// unchanged. Hosted Uncategorized is refused: there is no
+    /// folder to rename on Google Reader providers, and the
+    /// Miniflux default category is not a user folder either.
+    func renameCategory(from old: String, to rawNewName: String,
+                        in context: ModelContext) async throws {
+        let feeds = try context.fetch(FetchDescriptor<Feed>())
+        let articles = try context.fetch(FetchDescriptor<Article>())
+        let branch = CategoryPath.normalized(old)
+        let newName = CategoryPath.normalized(rawNewName)
+        guard newName != branch, newName != Category.uncategorized else {
+            throw HostedCategoryError.invalidRename(CategoryPath.spoken(branch),
+                                                    CategoryPath.spoken(newName))
+        }
+        var stored = Set<String>()
+        for feed in feeds { stored.insert(feed.category) }
+        for article in articles {
+            if let moved = article.movedCategory { stored.insert(moved) }
+            stored.formUnion(article.labels)
+        }
+        let names = CategoryPath.allPaths(Array(stored))
+        guard !names.contains(newName), !CategoryPath.contains(branch, newName) else {
+            throw HostedCategoryError.destinationExists(CategoryPath.spoken(branch),
+                                                        CategoryPath.spoken(newName))
+        }
+        let hostedFeeds = categoryBranchFeeds(feeds, branch: branch).filter(\.isHosted)
+        guard !hostedFeeds.isEmpty else {
+            applyLocalCategoryRename(branch, to: newName, feeds: feeds, articles: articles)
+            try context.save()
+            return
+        }
+        let config = try hostedConfigForCategory(hostedFeeds)
+        guard branch != Category.uncategorized else {
+            throw HostedCategoryError.hostedUncategorized(config.kind.title)
+        }
+        let localRefs = hostedFeeds.map {
+            HostedSync.HostedCategoryFeed(id: $0.id, category: CategoryPath.normalized($0.category))
+        }
+        if config.kind == .inoreader {
+            // Inoreader folder names cannot contain slashes, so a
+            // nested destination (or a descendant rewrite that
+            // would nest) is refused before any network use.
+            for ref in localRefs {
+                let rewritten = CategoryPath.rewriting(ref.category, from: branch, to: newName) ?? newName
+                if rewritten.contains("/") {
+                    throw HostedCategoryError.inoreaderNested(CategoryPath.spoken(rewritten))
+                }
+            }
+        }
+        try await HostedSync(session: session).renameHostedCategory(
+            branch: branch, to: newName, localFeeds: localRefs, config: config)
+        applyLocalCategoryRename(branch, to: newName, feeds: feeds, articles: articles)
+        try context.save()
+    }
+
+    /// Deletes a whole category branch by full path, keeping every
+    /// feed. Local-only branches behave as before. Hosted branches
+    /// of the signed-in account are changed on the provider first
+    /// and verified there; the local delete lands only after that
+    /// succeeds. One honest exception: when Miniflux feeds are
+    /// already safe in Uncategorized but an empty category could
+    /// not be removed there, the local library is updated to match
+    /// the server (feeds in Uncategorized) and the error is then
+    /// rethrown saying exactly that. Hosted Uncategorized is
+    /// refused, as for rename.
+    func deleteCategory(_ rawBranch: String, in context: ModelContext) async throws {
+        let feeds = try context.fetch(FetchDescriptor<Feed>())
+        let articles = try context.fetch(FetchDescriptor<Article>())
+        let branch = CategoryPath.normalized(rawBranch)
+        let hostedFeeds = categoryBranchFeeds(feeds, branch: branch).filter(\.isHosted)
+        guard !hostedFeeds.isEmpty else {
+            applyLocalCategoryDelete(branch, feeds: feeds, articles: articles)
+            try context.save()
+            return
+        }
+        let config = try hostedConfigForCategory(hostedFeeds)
+        guard branch != Category.uncategorized else {
+            throw HostedCategoryError.hostedUncategorized(config.kind.title)
+        }
+        let localRefs = hostedFeeds.map {
+            HostedSync.HostedCategoryFeed(id: $0.id, category: CategoryPath.normalized($0.category))
+        }
+        do {
+            try await HostedSync(session: session).deleteHostedCategory(
+                branch: branch, localFeeds: localRefs, config: config)
+        } catch let error as HostedCategoryError {
+            if case .emptyDeleteFailed(_, _) = error {
+                // The provider already holds the feeds safely in
+                // Uncategorized: match the local library to that,
+                // then let the spoken error report the empty
+                // category left behind on the provider.
+                applyLocalCategoryDelete(branch, feeds: feeds, articles: articles)
+                try context.save()
+            }
+            throw error
+        }
+        applyLocalCategoryDelete(branch, feeds: feeds, articles: articles)
+        try context.save()
+    }
+
     func refresh(feed: Feed, in context: ModelContext) async {
         // The persisted YouTube recommendations feed (#4) has no
         // RSS to fetch: its refresh is the account browse, and a

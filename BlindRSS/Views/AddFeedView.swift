@@ -559,10 +559,13 @@ struct CategoriesManageView: View {
     @Environment(\.modelContext) private var context
     @Query(sort: \Feed.title) private var feeds: [Feed]
     @Query private var articles: [Article]
+    @State private var store = LibraryStore()
     @State private var renaming: String?
     @State private var newName = ""
+    @State private var deleting: String?
     @State private var exportingBranch: String?
     @State private var showingBranchExporter = false
+    @State private var isBusy = false
 
     /// Every folder by full path, ancestors included, so Tech can be
     /// renamed, deleted, or exported as a branch even when every feed
@@ -579,18 +582,26 @@ struct CategoriesManageView: View {
 
     var body: some View {
         List {
+            if isBusy {
+                Section {
+                    HStack {
+                        ProgressView().accessibilityLabel("Working")
+                        Text("Working").accessibilityLabel("Working")
+                    }
+                }
+            }
             ForEach(names, id: \.self) { name in
                 Text(name)
                     .accessibilityLabel("Category \(CategoryPath.spoken(name))")
                     .accessibilityHint("Shows category actions.")
                     .touchSwipeActions(edge: .trailing) {
-                        Button(role: .destructive) { delete(name) } label: { Label("Delete", systemImage: "trash") }
-                        Button { renaming = name; newName = name } label: { Label("Rename", systemImage: "pencil") }
-                        Button { exportingBranch = name; showingBranchExporter = true } label: { Label("Export Branch", systemImage: "square.and.arrow.up") }
+                        Button(role: .destructive) { if !isBusy { deleting = name } } label: { Label("Delete", systemImage: "trash") }
+                        Button { if !isBusy { renaming = name; newName = name } } label: { Label("Rename", systemImage: "pencil") }
+                        Button { if !isBusy { exportingBranch = name; showingBranchExporter = true } } label: { Label("Export Branch", systemImage: "square.and.arrow.up") }
                     }
-                    .accessibilityAction { renaming = name; newName = name } label: { Label("Rename", systemImage: "pencil") }
-                    .accessibilityAction { exportingBranch = name; showingBranchExporter = true } label: { Label("Export Branch to OPML", systemImage: "square.and.arrow.up") }
-                    .accessibilityAction { delete(name) } label: { Label("Delete Category", systemImage: "trash") }
+                    .accessibilityAction { if !isBusy { renaming = name; newName = name } } label: { Label("Rename", systemImage: "pencil") }
+                    .accessibilityAction { if !isBusy { exportingBranch = name; showingBranchExporter = true } } label: { Label("Export Branch to OPML", systemImage: "square.and.arrow.up") }
+                    .accessibilityAction { if !isBusy { deleting = name } } label: { Label("Delete Category", systemImage: "trash") }
             }
         }
         .navigationTitle("Categories")
@@ -598,6 +609,19 @@ struct CategoriesManageView: View {
             TextField("New name", text: $newName).accessibilityLabel("New category name")
             Button("Rename") { if let old = renaming { rename(from: old, to: newName) }; renaming = nil }
             Button("Cancel", role: .cancel) { renaming = nil }
+        } message: {
+            Text("The whole branch, including subcategories, will be renamed.")
+        }
+        .alert("Delete Category \(CategoryPath.spoken(deleting ?? ""))",
+               isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
+            Button("Delete Category", role: .destructive) {
+                if let name = deleting { deleting = nil; deleteConfirmed(name) }
+            }
+            .accessibilityHint("Deletes the category. Feeds are kept and moved to Uncategorized.")
+            Button("Cancel", role: .cancel) { deleting = nil }
+                .accessibilityHint("Keeps the category. Nothing changes.")
+        } message: {
+            Text(deleteConfirmationMessage)
         }
         // Desktop Export Category to OPML: just this branch, hierarchy
         // kept, named for the full path so two News branches do not
@@ -614,42 +638,55 @@ struct CategoriesManageView: View {
         return parts.isEmpty ? "blindrss-uncategorized" : "blindrss-" + parts.joined(separator: "-")
     }
 
-    /// Renaming or moving a folder rewrites its whole branch, as on the
-    /// desktop: descendant feeds, article moves, and labels keep their
-    /// place under the new path. A name that already exists, or one
-    /// inside the folder being renamed, is refused rather than merged.
-    private func rename(from old: String, to raw: String) {
-        let new = CategoryPath.normalized(raw)
-        guard new != old, new != Category.uncategorized else { return }
-        guard !names.contains(new), !CategoryPath.contains(old, new) else {
-            Announcer.announce("Category \(CategoryPath.spoken(old)) was not renamed: \(CategoryPath.spoken(new)) already exists or sits inside it.")
-            return
+    /// Confirmation copy for deleting a branch: feeds are always
+    /// kept and moved to Uncategorized, never deleted. When the
+    /// branch holds feeds of the signed-in hosted account, the
+    /// same move happens on the provider too.
+    private var deleteConfirmationMessage: String {
+        guard let deleting else { return "" }
+        var message = "Feeds in \(CategoryPath.spoken(deleting)) will be kept and moved to Uncategorized. No feeds will be deleted."
+        if let config = HostedConfig.load(),
+           feeds.contains(where: { feed in
+               CategoryPath.contains(deleting, CategoryPath.normalized(feed.category))
+                   && feed.id.hasPrefix(HostedSync.accountPrefix(for: config))
+           }) {
+            message += " This also happens on \(config.kind.title): its feeds move to Uncategorized there too, and the folder is removed."
         }
-        for feed in feeds {
-            if let moved = CategoryPath.rewriting(feed.category, from: old, to: new) { feed.category = moved }
-        }
-        for article in articles {
-            if let current = article.movedCategory,
-               let moved = CategoryPath.rewriting(current, from: old, to: new) { article.movedCategory = moved }
-            article.labels = article.labels.map { CategoryPath.rewriting($0, from: old, to: new) ?? $0 }
-        }
-        try? context.save()
-        Announcer.announce("Category \(CategoryPath.spoken(old)) renamed to \(CategoryPath.spoken(new)).")
+        return message
     }
 
-    /// Deleting a folder deletes the branch's categories but keeps
-    /// every feed: they return to Uncategorized, and article moves and
-    /// labels into the branch are cleared.
-    private func delete(_ name: String) {
-        for feed in feeds where CategoryPath.contains(name, feed.category) { feed.category = Category.uncategorized }
-        for article in articles {
-            if let moved = article.movedCategory, CategoryPath.contains(name, moved) {
-                article.movedCategory = nil; article.hiddenFromFeed = false
+    /// Rename and delete run through LibraryStore, which writes
+    /// the provider first for hosted branches and rewrites the
+    /// local branch (feeds, article moves, and labels) only after
+    /// the provider confirms. The busy flag keeps a second tap
+    /// from starting a second change while one is in flight.
+    private func rename(from old: String, to raw: String) {
+        guard !isBusy else { return }
+        let new = CategoryPath.normalized(raw)
+        isBusy = true
+        Task {
+            defer { isBusy = false }
+            do {
+                try await store.renameCategory(from: old, to: raw, in: context)
+                Announcer.announce("Category \(CategoryPath.spoken(old)) renamed to \(CategoryPath.spoken(new)).")
+            } catch {
+                Announcer.announce(error.localizedDescription)
             }
-            article.labels.removeAll { CategoryPath.contains(name, $0) }
         }
-        try? context.save()
-        Announcer.announce("Category \(CategoryPath.spoken(name)) deleted. Its feeds are in Uncategorized.")
+    }
+
+    private func deleteConfirmed(_ name: String) {
+        guard !isBusy else { return }
+        isBusy = true
+        Task {
+            defer { isBusy = false }
+            do {
+                try await store.deleteCategory(name, in: context)
+                Announcer.announce("Category \(CategoryPath.spoken(name)) deleted. Its feeds are in Uncategorized.")
+            } catch {
+                Announcer.announce(error.localizedDescription)
+            }
+        }
     }
 }
 

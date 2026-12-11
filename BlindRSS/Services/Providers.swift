@@ -487,6 +487,59 @@ enum HostedSubscriptionError: LocalizedError {
     }
 }
 
+/// A hosted category rename or delete failure the UI can speak
+/// as-is. Branch names arrive already spoken (full path segments
+/// joined by commas). Every case says what actually happened on
+/// the provider and on this device; a partially applied provider
+/// change is never described as "nothing was changed". No case
+/// carries a token.
+enum HostedCategoryError: LocalizedError {
+    case wrongAccount
+    case missingAccount
+    case hostedUncategorized(String)
+    case invalidRename(String, String)
+    case destinationExists(String, String)
+    case destinationExistsOnServer(String, String, String)
+    case inoreaderNested(String)
+    case staleMirror(String, String)
+    case http(String, String, Int)
+    case unreadable(String, String)
+    case failedRolledBack(String, String, String)
+    case failedRollbackFailed(String, String, String)
+    case emptyDeleteFailed(String, String)
+
+    var errorDescription: String? {
+        switch self {
+        case .wrongAccount:
+            return "This category holds feeds from a hosted account that is not the one signed in on this device, so nothing was changed."
+        case .missingAccount:
+            return "This category holds hosted feeds but no hosted account is signed in on this device, so nothing was changed. Sign in under Online Account, or sync first."
+        case .hostedUncategorized(let name):
+            return "Uncategorized on \(name) cannot be renamed or deleted from here. Move its feeds into a category one by one instead. Nothing was changed."
+        case .invalidRename(let old, let new):
+            return "Category \(old) was not renamed to \(new). Choose a new name that is different and is not Uncategorized. Nothing was changed."
+        case .destinationExists(let old, let new):
+            return "Category \(old) was not renamed: \(new) already exists or sits inside it. Nothing was changed."
+        case .destinationExistsOnServer(let name, let old, let new):
+            return "Category \(old) was not renamed: \(new) already exists on \(name). Nothing was changed."
+        case .inoreaderNested(let new):
+            return "Inoreader folder names cannot contain slashes, so \(new) cannot be used as an Inoreader folder. Nested categories are not supported for Inoreader folders. Nothing was changed."
+        case .staleMirror(let name, let branch):
+            return "\(name) does not match this device for category \(branch), so nothing was changed. Sync first, then try again."
+        case .http(let name, let action, let status):
+            return "\(name) could not \(action): HTTP \(status). Nothing was changed on this device."
+        case .unreadable(let name, let action):
+            return "\(name) could not \(action), and its answer could not be verified. Nothing was changed on this device."
+        case .failedRolledBack(let name, let branch, let action):
+            return "\(name) could not \(action) category \(branch). The provider was restored and nothing was changed on this device."
+        case .failedRollbackFailed(let name, let branch, let action):
+            return "\(name) could not \(action) category \(branch), and the provider could not be fully restored. The provider may be partly changed, but nothing was changed on this device. Sync to reconcile."
+        case .emptyDeleteFailed(let name, let branch):
+            return "Your feeds are safe in Uncategorized on \(name) and on this device, but an empty category from \(branch) was left on \(name). No feeds were deleted."
+        }
+    }
+}
+
 @MainActor
 final class HostedSync {
     private let session: URLSession
@@ -1428,6 +1481,432 @@ final class HostedSync {
                                   form: form.keys.sorted().map { ($0, form[$0] ?? "") })
         } catch LibraryError.httpStatus(let status) {
             throw HostedSubscriptionError.httpStatus(config.kind.title, action, status)
+        }
+    }
+
+    // MARK: Hosted category rename and delete
+
+    /// One locally mirrored hosted feed in a category branch: its
+    /// local id and its stored (normalized) category. The caller
+    /// has already refused feeds of any other account, so these
+    /// ids belong to `config`.
+    struct HostedCategoryFeed: Sendable {
+        let id: String
+        let category: String
+    }
+
+    /// Renames a category branch on the provider first. Nothing
+    /// local changes in here; the caller rewrites the local branch
+    /// only after this returns. A stale local mirror (a feed the
+    /// server does not hold, or holds under another category) is
+    /// refused before any write, and a server side destination
+    /// collision is refused before any write too.
+    func renameHostedCategory(branch: String, to newName: String,
+                              localFeeds: [HostedCategoryFeed],
+                              config: HostedConfig) async throws {
+        guard !config.token.isEmpty else { throw HostedSubscriptionError.missingToken(config.kind.title) }
+        if config.kind == .miniflux {
+            try await renameMinifluxCategory(branch: branch, to: newName,
+                                             localFeeds: localFeeds, config: config)
+        } else {
+            try await renameGReaderCategory(branch: branch, to: newName,
+                                            localFeeds: localFeeds, config: config)
+        }
+    }
+
+    /// Deletes a category branch on the provider, keeping every
+    /// feed. Miniflux deletes a category together with its feeds,
+    /// so its feeds are moved to Uncategorized and that move is
+    /// verified empty before any DELETE is sent. Google Reader
+    /// providers only drop the folder label; feeds stay subscribed.
+    /// Nothing local changes in here; the caller applies the local
+    /// delete only after this returns, except the Miniflux
+    /// emptyDeleteFailed case, where the caller first matches the
+    /// local library to the server (feeds safe in Uncategorized)
+    /// and then rethrows.
+    func deleteHostedCategory(branch: String, localFeeds: [HostedCategoryFeed],
+                              config: HostedConfig) async throws {
+        guard !config.token.isEmpty else { throw HostedSubscriptionError.missingToken(config.kind.title) }
+        if config.kind == .miniflux {
+            try await deleteMinifluxCategory(branch: branch, localFeeds: localFeeds, config: config)
+        } else {
+            try await deleteGReaderCategory(branch: branch, localFeeds: localFeeds, config: config)
+        }
+    }
+
+    /// Maps a pre-write failure (a refused or unreadable read) to a
+    /// spoken error that truthfully says nothing was changed,
+    /// because preflight runs before the first write.
+    private func categoryPreflightError(_ error: Error, config: HostedConfig,
+                                        action: String) -> HostedCategoryError {
+        if let categoryError = error as? HostedCategoryError { return categoryError }
+        if let libraryError = error as? LibraryError, case .httpStatus(let status) = libraryError {
+            return .http(config.kind.title, action, status)
+        }
+        return .unreadable(config.kind.title, action)
+    }
+
+    // Miniflux category operations. Miniflux category titles are
+    // flat strings, so a nested local path matches a server title
+    // segment by segment through CategoryPath.contains.
+
+    private func minifluxPreflight(branch: String, localFeeds: [HostedCategoryFeed],
+                                   config: HostedConfig) async throws -> (mapping: [MFCat], categories: [MFCat], feeds: [MFFeed]) {
+        let categories: [MFCat]
+        let feeds: [MFFeed]
+        do {
+            categories = try await request(config: config, path: "/v1/categories", decode: [MFCat].self)
+            feeds = try await request(config: config, path: "/v1/feeds", decode: [MFFeed].self)
+        } catch {
+            throw categoryPreflightError(error, config: config, action: "read categories and feeds")
+        }
+        // The mapping covers every server category inside the
+        // branch, including empty descendants the local library
+        // cannot see. A feed's inline category is folded in so a
+        // category the list somehow omits is still covered.
+        var byID: [Int: MFCat] = [:]
+        for category in categories { byID[category.id] = category }
+        for feed in feeds {
+            if let category = feed.category, byID[category.id] == nil,
+               CategoryPath.contains(branch, CategoryPath.normalized(category.title)) {
+                byID[category.id] = category
+            }
+        }
+        let mapping = byID.values
+            .filter { CategoryPath.contains(branch, CategoryPath.normalized($0.title)) }
+            .sorted { $0.title < $1.title }
+        for local in localFeeds {
+            let localCategory = CategoryPath.normalized(local.category)
+            guard mapping.contains(where: { CategoryPath.normalized($0.title) == localCategory }),
+                  let serverID = Self.minifluxID(feedID: local.id),
+                  let serverFeed = feeds.first(where: { $0.id == serverID }),
+                  let serverCategory = serverFeed.category,
+                  CategoryPath.normalized(serverCategory.title) == localCategory
+            else {
+                throw HostedCategoryError.staleMirror(config.kind.title, CategoryPath.spoken(branch))
+            }
+        }
+        return (mapping, categories, feeds)
+    }
+
+    private func renameMinifluxCategory(branch: String, to newName: String,
+                                        localFeeds: [HostedCategoryFeed],
+                                        config: HostedConfig) async throws {
+        let preflight = try await minifluxPreflight(branch: branch, localFeeds: localFeeds, config: config)
+        let mappingIDs = Set(preflight.mapping.map(\.id))
+        let destinations = preflight.mapping.compactMap {
+            CategoryPath.rewriting(CategoryPath.normalized($0.title), from: branch, to: newName)
+        }
+        for category in preflight.categories where !mappingIDs.contains(category.id) {
+            if destinations.contains(where: { $0.caseInsensitiveCompare(category.title) == .orderedSame }) {
+                throw HostedCategoryError.destinationExistsOnServer(
+                    config.kind.title, CategoryPath.spoken(branch), CategoryPath.spoken(newName))
+            }
+        }
+        var completed: [(id: Int, from: String)] = []
+        do {
+            for category in preflight.mapping {
+                let from = CategoryPath.normalized(category.title)
+                let to = CategoryPath.rewriting(from, from: branch, to: newName) ?? newName
+                let updated: MFCat = try await request(
+                    config: config, path: "/v1/categories/\(category.id)", decode: MFCat.self,
+                    method: "PUT", body: ["title": to])
+                guard CategoryPath.normalized(updated.title) == to else {
+                    throw HostedCategoryError.unreadable(config.kind.title, "rename a category")
+                }
+                completed.append((category.id, from))
+            }
+        } catch {
+            var restored = true
+            for item in completed.reversed() {
+                do {
+                    let back: MFCat = try await request(
+                        config: config, path: "/v1/categories/\(item.id)", decode: MFCat.self,
+                        method: "PUT", body: ["title": item.from])
+                    if CategoryPath.normalized(back.title) != item.from { restored = false }
+                } catch {
+                    restored = false
+                }
+            }
+            if restored {
+                throw HostedCategoryError.failedRolledBack(
+                    config.kind.title, CategoryPath.spoken(branch), "rename")
+            }
+            throw HostedCategoryError.failedRollbackFailed(
+                config.kind.title, CategoryPath.spoken(branch), "rename")
+        }
+    }
+
+    /// Best-effort return of moved Miniflux feeds to their original
+    /// categories. True only when every rollback move was verified
+    /// by the returned feed.
+    private func rollbackMinifluxMoves(_ moved: [(feedID: Int, fromCategoryID: Int)],
+                                       config: HostedConfig) async -> Bool {
+        var restored = true
+        for item in moved.reversed() {
+            do {
+                let back: MFFeed = try await request(
+                    config: config, path: "/v1/feeds/\(item.feedID)", decode: MFFeed.self,
+                    method: "PUT", body: ["category_id": item.fromCategoryID])
+                if back.category?.id != item.fromCategoryID { restored = false }
+            } catch {
+                restored = false
+            }
+        }
+        return restored
+    }
+
+    private func deleteMinifluxCategory(branch: String, localFeeds: [HostedCategoryFeed],
+                                        config: HostedConfig) async throws {
+        let preflight = try await minifluxPreflight(branch: branch, localFeeds: localFeeds, config: config)
+        let targetIDs = Set(preflight.mapping.map(\.id))
+        let uncategorized: MFCat
+        if let existing = preflight.categories.first(where: {
+            $0.title.caseInsensitiveCompare(Category.uncategorized) == .orderedSame
+        }) {
+            uncategorized = existing
+        } else {
+            do {
+                uncategorized = try await request(config: config, path: "/v1/categories", decode: MFCat.self,
+                                                  method: "POST", body: ["title": Category.uncategorized])
+            } catch {
+                throw categoryPreflightError(error, config: config, action: "create the Uncategorized category")
+            }
+        }
+        // Miniflux DELETE removes a category with its feeds and
+        // entries, so every server feed in a target category,
+        // mirrored locally or not, moves out before any DELETE.
+        let toMove = preflight.feeds.filter {
+            if let categoryID = $0.category?.id { return targetIDs.contains(categoryID) }
+            return false
+        }
+        var moved: [(feedID: Int, fromCategoryID: Int)] = []
+        do {
+            for feed in toMove {
+                guard let fromID = feed.category?.id else { continue }
+                let updated: MFFeed = try await request(
+                    config: config, path: "/v1/feeds/\(feed.id)", decode: MFFeed.self,
+                    method: "PUT", body: ["category_id": uncategorized.id])
+                guard updated.category?.id == uncategorized.id else {
+                    throw HostedCategoryError.unreadable(config.kind.title, "move a feed to Uncategorized")
+                }
+                moved.append((feed.id, fromID))
+            }
+        } catch {
+            if await rollbackMinifluxMoves(moved, config: config) {
+                throw HostedCategoryError.failedRolledBack(
+                    config.kind.title, CategoryPath.spoken(branch), "delete, because a feed could not be moved out of")
+            }
+            throw HostedCategoryError.failedRollbackFailed(
+                config.kind.title, CategoryPath.spoken(branch), "delete, because a feed could not be moved out of")
+        }
+        // Verification: a fresh feed list must show no feed left in
+        // a target category before any DELETE is sent.
+        let stillThere: Bool
+        do {
+            let after: [MFFeed] = try await request(config: config, path: "/v1/feeds", decode: [MFFeed].self)
+            stillThere = after.contains {
+                if let categoryID = $0.category?.id { return targetIDs.contains(categoryID) }
+                return false
+            }
+        } catch {
+            if await rollbackMinifluxMoves(moved, config: config) {
+                throw HostedCategoryError.failedRolledBack(
+                    config.kind.title, CategoryPath.spoken(branch), "delete, because the result could not be verified for")
+            }
+            throw HostedCategoryError.failedRollbackFailed(
+                config.kind.title, CategoryPath.spoken(branch), "delete, because the result could not be verified for")
+        }
+        if stillThere {
+            if await rollbackMinifluxMoves(moved, config: config) {
+                throw HostedCategoryError.failedRolledBack(
+                    config.kind.title, CategoryPath.spoken(branch), "delete, because feeds still remain in")
+            }
+            throw HostedCategoryError.failedRollbackFailed(
+                config.kind.title, CategoryPath.spoken(branch), "delete, because feeds still remain in")
+        }
+        var deleteFailed = false
+        for category in preflight.mapping {
+            do {
+                _ = try await perform(config: config, path: "/v1/categories/\(category.id)", method: "DELETE")
+            } catch {
+                deleteFailed = true
+            }
+        }
+        if deleteFailed {
+            // Feeds are already safe in Uncategorized on the
+            // server; only an empty category was left behind.
+            throw HostedCategoryError.emptyDeleteFailed(config.kind.title, CategoryPath.spoken(branch))
+        }
+    }
+
+    // Google Reader category operations (Inoreader, The Old
+    // Reader, BazQux). rename-tag and disable-tag act on folder
+    // labels. The edit endpoints can answer a bare OK for a
+    // refusal, so every change is verified against a fresh
+    // subscription list, as subscribeGReader does. Empty server
+    // folders with no subscriptions never appear in that list and
+    // are out of scope here.
+
+    private func gReaderLabels(_ sub: GRSub) -> [String] {
+        (sub.categories ?? []).compactMap(\.label).filter { !$0.isEmpty }
+    }
+
+    private func gReaderSubscriptions(config: HostedConfig) async throws -> GRSubs {
+        try await request(config: config, path: "/reader/api/0/subscription/list?output=json",
+                          decode: GRSubs.self)
+    }
+
+    /// The rename-tag dest value for a rewritten label. Inoreader
+    /// takes the bare new folder name (its folder names cannot
+    /// contain slashes, which the caller refuses before any
+    /// network use); The Old Reader and BazQux take the full
+    /// user/-/label/ destination, as their tag endpoints do.
+    private func gReaderDestLabel(_ rewritten: String, config: HostedConfig) -> String {
+        config.kind == .inoreader ? rewritten : "user/-/label/\(rewritten)"
+    }
+
+    private struct GReaderExpected {
+        let streamID: String
+        let oldLabel: String
+        let newLabel: String
+    }
+
+    /// Shared Google Reader preflight: every local hosted feed in
+    /// the branch must exist on the server carrying its local
+    /// category label, or the mirror is stale and nothing changes.
+    private func gReaderExpected(branch: String, newName: String?,
+                                 localFeeds: [HostedCategoryFeed],
+                                 config: HostedConfig) async throws -> (expected: [GReaderExpected], subs: GRSubs) {
+        let subs: GRSubs
+        do {
+            subs = try await gReaderSubscriptions(config: config)
+        } catch {
+            throw categoryPreflightError(error, config: config, action: "read subscriptions")
+        }
+        var expected: [GReaderExpected] = []
+        for local in localFeeds {
+            let label = CategoryPath.normalized(local.category)
+            guard let streamID = Self.gReaderStreamID(feedID: local.id, kind: config.kind),
+                  let sub = subs.subscriptions.first(where: { $0.id == streamID }),
+                  gReaderLabels(sub).contains(where: { CategoryPath.normalized($0) == label })
+            else {
+                throw HostedCategoryError.staleMirror(config.kind.title, CategoryPath.spoken(branch))
+            }
+            let newLabel = newName.flatMap {
+                CategoryPath.rewriting(label, from: branch, to: $0)
+            } ?? label
+            expected.append(GReaderExpected(streamID: streamID, oldLabel: label, newLabel: newLabel))
+        }
+        return (expected, subs)
+    }
+
+    private func rollbackGReaderRenames(_ completed: [GReaderExpected], branch: String,
+                                        to newName: String, config: HostedConfig) async -> Bool {
+        var restored = true
+        // One rename back per distinct completed label, reversed.
+        var seen = Set<String>()
+        for item in completed.reversed().map(\.oldLabel) where !seen.contains(item) {
+            seen.insert(item)
+            guard let rewritten = CategoryPath.rewriting(item, from: branch, to: newName) else {
+                restored = false
+                continue
+            }
+            do {
+                try await send(config: config, path: "/reader/api/0/rename-tag", method: "POST",
+                               form: [("s", "user/-/label/\(rewritten)"),
+                                      ("dest", gReaderDestLabel(item, config: config))])
+            } catch {
+                restored = false
+            }
+        }
+        return restored
+    }
+
+    private func renameGReaderCategory(branch: String, to newName: String,
+                                       localFeeds: [HostedCategoryFeed],
+                                       config: HostedConfig) async throws {
+        let preflight = try await gReaderExpected(branch: branch, newName: newName,
+                                                  localFeeds: localFeeds, config: config)
+        let destinations = Set(preflight.expected.map(\.newLabel))
+        for sub in preflight.subs.subscriptions {
+            for label in gReaderLabels(sub) where destinations.contains(CategoryPath.normalized(label)) {
+                throw HostedCategoryError.destinationExistsOnServer(
+                    config.kind.title, CategoryPath.spoken(branch), CategoryPath.spoken(newName))
+            }
+        }
+        let sources = Array(Set(preflight.expected.map(\.oldLabel))).sorted()
+        var completed: [GReaderExpected] = []
+        do {
+            for old in sources {
+                let rewritten = CategoryPath.rewriting(old, from: branch, to: newName) ?? newName
+                try await send(config: config, path: "/reader/api/0/rename-tag", method: "POST",
+                               form: [("s", "user/-/label/\(old)"),
+                                      ("dest", gReaderDestLabel(rewritten, config: config))])
+                completed.append(GReaderExpected(streamID: "", oldLabel: old, newLabel: rewritten))
+            }
+            let after = try await gReaderSubscriptions(config: config)
+            for item in preflight.expected {
+                guard let sub = after.subscriptions.first(where: { $0.id == item.streamID }) else {
+                    throw HostedCategoryError.unreadable(config.kind.title, "verify the renamed subscriptions")
+                }
+                let labels = gReaderLabels(sub).map(CategoryPath.normalized)
+                guard labels.contains(item.newLabel), !labels.contains(item.oldLabel) else {
+                    throw HostedCategoryError.unreadable(config.kind.title, "verify the renamed subscriptions")
+                }
+            }
+        } catch {
+            if await rollbackGReaderRenames(completed, branch: branch, to: newName, config: config) {
+                throw HostedCategoryError.failedRolledBack(
+                    config.kind.title, CategoryPath.spoken(branch), "rename")
+            }
+            throw HostedCategoryError.failedRollbackFailed(
+                config.kind.title, CategoryPath.spoken(branch), "rename")
+        }
+    }
+
+    private func deleteGReaderCategory(branch: String, localFeeds: [HostedCategoryFeed],
+                                       config: HostedConfig) async throws {
+        let preflight = try await gReaderExpected(branch: branch, newName: nil,
+                                                  localFeeds: localFeeds, config: config)
+        let labels = Array(Set(preflight.expected.map(\.oldLabel))).sorted()
+        var completed: [String] = []
+        do {
+            for label in labels {
+                try await send(config: config, path: "/reader/api/0/disable-tag", method: "POST",
+                               form: [("s", "user/-/label/\(label)")])
+                completed.append(label)
+            }
+            let after = try await gReaderSubscriptions(config: config)
+            for item in preflight.expected {
+                guard let sub = after.subscriptions.first(where: { $0.id == item.streamID }) else {
+                    throw HostedCategoryError.unreadable(config.kind.title, "verify the deleted folder")
+                }
+                let afterLabels = gReaderLabels(sub).map(CategoryPath.normalized)
+                if afterLabels.contains(item.oldLabel) {
+                    throw HostedCategoryError.unreadable(config.kind.title, "verify the deleted folder")
+                }
+            }
+        } catch {
+            // Re-add each completed label to the feeds that had
+            // it, one subscription edit per feed.
+            var restored = true
+            for item in preflight.expected where completed.contains(item.oldLabel) {
+                do {
+                    try await postSubscriptionEdit(
+                        config: config, action: "restore a folder label",
+                        form: ["s": item.streamID, "ac": "edit",
+                               "a": "user/-/label/\(item.oldLabel)"])
+                } catch {
+                    restored = false
+                }
+            }
+            if restored {
+                throw HostedCategoryError.failedRolledBack(
+                    config.kind.title, CategoryPath.spoken(branch), "delete")
+            }
+            throw HostedCategoryError.failedRollbackFailed(
+                config.kind.title, CategoryPath.spoken(branch), "delete")
         }
     }
 

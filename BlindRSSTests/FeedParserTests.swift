@@ -2940,3 +2940,662 @@ final class HostedSubscriptionTests: XCTestCase {
         XCTAssertEqual(try context.fetchCount(FetchDescriptor<Feed>()), 4)
     }
 }
+
+/// Mutable Miniflux server stand-in for category tests: categories
+/// and feeds change as the client writes, so request order and
+/// rollback writes are observable in the recorded requests.
+private struct HostedCategoryMFCategory { var id: Int; var title: String }
+private struct HostedCategoryMFFeed { var id: Int; var title: String; var url: String; var categoryID: Int }
+private final class HostedCategoryMFState {
+    var categories: [HostedCategoryMFCategory] = []
+    var feeds: [HostedCategoryMFFeed] = []
+    var failCategoryPUT: Set<Int> = []
+    var failFeedPUT: Set<Int> = []
+}
+
+/// Mutable Google Reader server stand-in for category tests.
+private struct HostedCategoryGRSub { var id: String; var title: String; var url: String; var labels: [String] }
+private final class HostedCategoryGRState {
+    var subs: [HostedCategoryGRSub] = []
+    var ignoreRenames = false
+    var ignoreDisables = false
+}
+
+/// Hosted category rename and delete against fake providers: the
+/// provider is written and verified first, failures roll the
+/// provider back and leave the local library unchanged, and a
+/// Miniflux category is never deleted while a feed sits in it.
+final class HostedCategoryTests: XCTestCase {
+    @MainActor
+    private func makeStore(_ config: HostedConfig?) -> (LibraryStore, ModelContainer, ModelContext) {
+        let container = try! ModelContainer(for: Feed.self, Article.self, Chapter.self,
+                                            DeletedArticle.self, FilterRule.self,
+                                            configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [FakeProviderProtocol.self]
+        FakeProviderProtocol.reset()
+        let store = LibraryStore(session: URLSession(configuration: configuration),
+                                 hostedConfig: { config })
+        return (store, container, container.mainContext)
+    }
+
+    private var miniflux: HostedConfig {
+        HostedConfig(kind: .miniflux, baseURL: "https://rss.example.com", username: "", token: "tok")
+    }
+    private var oldReader: HostedConfig {
+        HostedConfig(kind: .theOldReader, baseURL: "", username: "", token: "tok")
+    }
+    private var bazQux: HostedConfig {
+        HostedConfig(kind: .bazqux, baseURL: "", username: "", token: "tok")
+    }
+    private var inoreader: HostedConfig {
+        HostedConfig(kind: .inoreader, baseURL: "", username: "", token: "tok")
+    }
+
+    @MainActor
+    private func seedFeed(id: String, category: String, in context: ModelContext) -> Feed {
+        let feed = Feed(id: id, url: id, title: "Feed \(id)", category: category)
+        context.insert(feed)
+        return feed
+    }
+
+    @MainActor
+    private func seedArticle(id: String, feed: Feed, moved: String? = nil,
+                             labels: [String] = [], in context: ModelContext) -> Article {
+        let article = Article(id: id, title: "Article \(id)", url: "https://a.example/\(id)",
+                              content: "", feed: feed)
+        article.movedCategory = moved
+        article.labels = labels
+        feed.articles.append(article)
+        context.insert(article)
+        return article
+    }
+
+    private static func jsonData(_ object: Any) -> Data {
+        (try? JSONSerialization.data(withJSONObject: object)) ?? Data()
+    }
+
+    private static func jsonObject(_ data: Data) -> [String: Any] {
+        (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+    }
+
+    private func recorded(method: String, pathPrefix: String) -> [(request: URLRequest, body: Data)] {
+        FakeProviderProtocol.recorded.filter {
+            $0.request.httpMethod == method && ($0.request.url?.path ?? "").hasPrefix(pathPrefix)
+        }
+    }
+
+    private func recordedBodyStrings(method: String, pathPrefix: String) -> [String] {
+        recorded(method: method, pathPrefix: pathPrefix)
+            .map { String(data: $0.body, encoding: .utf8) ?? "" }
+    }
+
+    // MARK: Miniflux fake
+
+    private static func mfFeedObject(_ state: HostedCategoryMFState,
+                                     _ feed: HostedCategoryMFFeed) -> [String: Any] {
+        let category = state.categories.first(where: { $0.id == feed.categoryID })
+        return ["id": feed.id, "title": feed.title, "feed_url": feed.url,
+                "category": ["id": feed.categoryID,
+                             "title": category?.title ?? Category.uncategorized]]
+    }
+
+    private static func mfResponse(state: HostedCategoryMFState, request: URLRequest,
+                                   body: Data) -> (Int, Data) {
+        let path = request.url?.path ?? ""
+        let method = request.httpMethod ?? ""
+        let parts = path.split(separator: "/").map(String.init)
+        let object = jsonObject(body)
+        if method == "GET", path == "/v1/categories" {
+            return (200, jsonData(state.categories.map { ["id": $0.id, "title": $0.title] }))
+        }
+        if method == "POST", path == "/v1/categories" {
+            let id = (state.categories.map(\.id).max() ?? 0) + 1
+            let title = object["title"] as? String ?? ""
+            state.categories.append(HostedCategoryMFCategory(id: id, title: title))
+            return (201, jsonData(["id": id, "title": title]))
+        }
+        if method == "GET", path == "/v1/feeds" {
+            return (200, jsonData(state.feeds.map { mfFeedObject(state, $0) }))
+        }
+        if parts.count == 3, parts[0] == "v1", parts[1] == "categories", let id = Int(parts[2]) {
+            if method == "PUT" {
+                if state.failCategoryPUT.contains(id) { return (500, Data()) }
+                guard let index = state.categories.firstIndex(where: { $0.id == id }) else { return (404, Data()) }
+                let title = object["title"] as? String ?? ""
+                state.categories[index].title = title
+                return (200, jsonData(["id": id, "title": title]))
+            }
+            if method == "DELETE" {
+                state.categories.removeAll { $0.id == id }
+                return (204, Data())
+            }
+        }
+        if parts.count == 3, parts[0] == "v1", parts[1] == "feeds", let id = Int(parts[2]),
+           method == "PUT" {
+            if state.failFeedPUT.contains(id) { return (500, Data()) }
+            guard let index = state.feeds.firstIndex(where: { $0.id == id }),
+                  let categoryID = object["category_id"] as? Int else { return (404, Data()) }
+            state.feeds[index].categoryID = categoryID
+            return (200, jsonData(mfFeedObject(state, state.feeds[index])))
+        }
+        return (404, Data())
+    }
+
+    private func installMinifluxFake(_ state: HostedCategoryMFState) {
+        FakeProviderProtocol.handler = { [state] request, body in
+            HostedCategoryTests.mfResponse(state: state, request: request, body: body)
+        }
+    }
+
+    // MARK: Google Reader fake
+
+    private static func formPairs(_ body: Data) -> [String: String] {
+        let text = String(data: body, encoding: .utf8) ?? ""
+        var pairs: [String: String] = [:]
+        for part in text.split(separator: "&") {
+            let fields = part.split(separator: "=", maxSplits: 1)
+            guard fields.count == 2 else { continue }
+            let key = String(fields[0]).removingPercentEncoding ?? String(fields[0])
+            pairs[key] = String(fields[1]).removingPercentEncoding ?? String(fields[1])
+        }
+        return pairs
+    }
+
+    private static func grResponse(state: HostedCategoryGRState, request: URLRequest,
+                                   body: Data) -> (Int, Data) {
+        let path = request.url?.path ?? ""
+        if path.hasSuffix("/subscription/list") {
+            let subs = state.subs.map { sub -> [String: Any] in
+                ["id": sub.id, "title": sub.title, "url": sub.url,
+                 "categories": sub.labels.map { ["label": $0] }]
+            }
+            return (200, jsonData(["subscriptions": subs]))
+        }
+        let form = formPairs(body)
+        if path.hasSuffix("/rename-tag") {
+            if state.ignoreRenames { return (200, Data("OK".utf8)) }
+            guard let source = form["s"], let dest = form["dest"] else { return (400, Data()) }
+            let prefix = "user/-/label/"
+            let oldLabel = source.hasPrefix(prefix) ? String(source.dropFirst(prefix.count)) : source
+            let newLabel = dest.hasPrefix(prefix) ? String(dest.dropFirst(prefix.count)) : dest
+            for index in state.subs.indices where state.subs[index].labels.contains(oldLabel) {
+                state.subs[index].labels = state.subs[index].labels.map { $0 == oldLabel ? newLabel : $0 }
+            }
+            return (200, Data("OK".utf8))
+        }
+        if path.hasSuffix("/disable-tag") {
+            if state.ignoreDisables { return (200, Data("OK".utf8)) }
+            guard let source = form["s"] else { return (400, Data()) }
+            let prefix = "user/-/label/"
+            let label = source.hasPrefix(prefix) ? String(source.dropFirst(prefix.count)) : source
+            for index in state.subs.indices {
+                state.subs[index].labels.removeAll { $0 == label }
+            }
+            return (200, Data("OK".utf8))
+        }
+        if path.hasSuffix("/subscription/edit") {
+            if let streamID = form["s"], let added = form["a"] {
+                let prefix = "user/-/label/"
+                let label = added.hasPrefix(prefix) ? String(added.dropFirst(prefix.count)) : added
+                for index in state.subs.indices where state.subs[index].id == streamID
+                    && !state.subs[index].labels.contains(label) {
+                    state.subs[index].labels.append(label)
+                }
+            }
+            return (200, Data("OK".utf8))
+        }
+        return (404, Data())
+    }
+
+    private func installGReaderFake(_ state: HostedCategoryGRState) {
+        FakeProviderProtocol.handler = { [state] request, body in
+            HostedCategoryTests.grResponse(state: state, request: request, body: body)
+        }
+    }
+
+    @MainActor
+    func testMinifluxRenameBranchRewritesServerAndLocal() async throws {
+        let (store, container, context) = makeStore(miniflux)
+        defer { _ = container; FakeProviderProtocol.reset() }
+        let state = HostedCategoryMFState()
+        state.categories = [
+            HostedCategoryMFCategory(id: 1, title: "Tech"),
+            HostedCategoryMFCategory(id: 2, title: "Tech / News"),
+            HostedCategoryMFCategory(id: 3, title: "Tech / Empty"),
+            HostedCategoryMFCategory(id: 9, title: "Uncategorized"),
+        ]
+        state.feeds = [
+            HostedCategoryMFFeed(id: 10, title: "A", url: "https://a.example/feed", categoryID: 1),
+            HostedCategoryMFFeed(id: 11, title: "B", url: "https://b.example/feed", categoryID: 2),
+        ]
+        installMinifluxFake(state)
+        let top = seedFeed(id: "miniflux:10", category: "Tech", in: context)
+        let nested = seedFeed(id: "miniflux:11", category: "Tech / News", in: context)
+        let local = seedFeed(id: "https://local.example/feed", category: "Tech / News", in: context)
+        let article = seedArticle(id: "miniflux:110", feed: nested, moved: "Tech",
+                                  labels: ["Tech / News", "Other"], in: context)
+        try context.save()
+
+        try await store.renameCategory(from: "Tech", to: "Gadgets", in: context)
+
+        XCTAssertEqual(top.category, "Gadgets")
+        XCTAssertEqual(nested.category, "Gadgets / News")
+        XCTAssertEqual(local.category, "Gadgets / News")
+        XCTAssertEqual(article.movedCategory, "Gadgets")
+        XCTAssertEqual(article.labels, ["Gadgets / News", "Other"])
+        let puts = recorded(method: "PUT", pathPrefix: "/v1/categories/")
+        XCTAssertEqual(puts.count, 3, "every server category in the branch, empty ones included")
+        let titles = puts.map { Self.jsonObject($0.body)["title"] as? String }
+        XCTAssertEqual(Set(titles.compactMap { $0 }),
+                       ["Gadgets", "Gadgets / News", "Gadgets / Empty"])
+        XCTAssertEqual(state.categories.map(\.title).sorted(),
+                       ["Gadgets", "Gadgets / Empty", "Gadgets / News", "Uncategorized"])
+    }
+
+    @MainActor
+    func testMinifluxRenameFailureOnSecondCategoryRollsBack() async throws {
+        let (store, container, context) = makeStore(miniflux)
+        defer { _ = container; FakeProviderProtocol.reset() }
+        let state = HostedCategoryMFState()
+        state.categories = [
+            HostedCategoryMFCategory(id: 1, title: "Tech"),
+            HostedCategoryMFCategory(id: 2, title: "Tech / News"),
+            HostedCategoryMFCategory(id: 9, title: "Uncategorized"),
+        ]
+        state.feeds = [
+            HostedCategoryMFFeed(id: 10, title: "A", url: "https://a.example/feed", categoryID: 1),
+            HostedCategoryMFFeed(id: 11, title: "B", url: "https://b.example/feed", categoryID: 2),
+        ]
+        // Sorted by title, the second PUT is Tech / News (id 2).
+        state.failCategoryPUT = [2]
+        installMinifluxFake(state)
+        let top = seedFeed(id: "miniflux:10", category: "Tech", in: context)
+        let nested = seedFeed(id: "miniflux:11", category: "Tech / News", in: context)
+        let article = seedArticle(id: "miniflux:110", feed: nested, moved: "Tech / News",
+                                  labels: ["Tech"], in: context)
+        try context.save()
+
+        do {
+            try await store.renameCategory(from: "Tech", to: "Gadgets", in: context)
+            XCTFail("a refused rename must throw")
+        } catch let error as HostedCategoryError {
+            XCTAssertTrue((error.errorDescription ?? "").contains("nothing was changed on this device"),
+                          error.errorDescription ?? "")
+        }
+        XCTAssertEqual(top.category, "Tech")
+        XCTAssertEqual(nested.category, "Tech / News")
+        XCTAssertEqual(article.movedCategory, "Tech / News")
+        XCTAssertEqual(article.labels, ["Tech"])
+        let puts = recorded(method: "PUT", pathPrefix: "/v1/categories/")
+        XCTAssertEqual(puts.count, 3, "first rename, failed second, rollback of the first")
+        XCTAssertEqual(puts.last?.request.url?.path, "/v1/categories/1")
+        XCTAssertEqual(Self.jsonObject(puts.last?.body ?? Data())["title"] as? String, "Tech")
+        XCTAssertEqual(state.categories.map(\.title).sorted(),
+                       ["Tech", "Tech / News", "Uncategorized"])
+    }
+
+    @MainActor
+    func testMinifluxDeleteMovesEveryFeedBeforeDeletingCategories() async throws {
+        let (store, container, context) = makeStore(miniflux)
+        defer { _ = container; FakeProviderProtocol.reset() }
+        let state = HostedCategoryMFState()
+        state.categories = [
+            HostedCategoryMFCategory(id: 1, title: "Tech"),
+            HostedCategoryMFCategory(id: 2, title: "Tech / News"),
+            HostedCategoryMFCategory(id: 9, title: "Uncategorized"),
+        ]
+        state.feeds = [
+            HostedCategoryMFFeed(id: 10, title: "A", url: "https://a.example/feed", categoryID: 1),
+            HostedCategoryMFFeed(id: 11, title: "B", url: "https://b.example/feed", categoryID: 2),
+            // On the server only: never mirrored on this device.
+            HostedCategoryMFFeed(id: 12, title: "C", url: "https://c.example/feed", categoryID: 2),
+            HostedCategoryMFFeed(id: 13, title: "D", url: "https://d.example/feed", categoryID: 9),
+        ]
+        installMinifluxFake(state)
+        let top = seedFeed(id: "miniflux:10", category: "Tech", in: context)
+        let nested = seedFeed(id: "miniflux:11", category: "Tech / News", in: context)
+        let local = seedFeed(id: "https://local.example/feed", category: "Tech / News", in: context)
+        let article = seedArticle(id: "miniflux:110", feed: nested, moved: "Tech / News",
+                                  labels: ["Tech", "Other"], in: context)
+        try context.save()
+
+        try await store.deleteCategory("Tech", in: context)
+
+        XCTAssertEqual(top.category, Category.uncategorized)
+        XCTAssertEqual(nested.category, Category.uncategorized)
+        XCTAssertEqual(local.category, Category.uncategorized)
+        XCTAssertNil(article.movedCategory)
+        XCTAssertEqual(article.labels, ["Other"])
+        XCTAssertEqual(state.feeds.count, 4, "no feed was deleted on the server")
+        XCTAssertTrue(state.feeds.allSatisfy { $0.categoryID == 9 })
+        XCTAssertEqual(state.categories.map(\.title), ["Uncategorized"])
+        // Request order: every feed move, then a verification feed
+        // list, then category DELETEs. No DELETE before the moves.
+        let requests = FakeProviderProtocol.recorded
+        let moveIndexes = requests.indices.filter {
+            requests[$0].request.httpMethod == "PUT"
+                && (requests[$0].request.url?.path ?? "").hasPrefix("/v1/feeds/")
+        }
+        let deleteIndexes = requests.indices.filter {
+            requests[$0].request.httpMethod == "DELETE"
+        }
+        XCTAssertEqual(moveIndexes.count, 3, "all server feeds in the branch, mirrored or not")
+        XCTAssertEqual(deleteIndexes.count, 2)
+        if let lastMove = moveIndexes.last, let firstDelete = deleteIndexes.first {
+            XCTAssertLessThan(lastMove, firstDelete)
+            let verification = requests[(lastMove + 1)..<firstDelete].contains {
+                $0.request.httpMethod == "GET" && $0.request.url?.path == "/v1/feeds"
+            }
+            XCTAssertTrue(verification, "feeds were re-read after the moves and before any DELETE")
+        }
+        let moveBodies = recordedBodyStrings(method: "PUT", pathPrefix: "/v1/feeds/")
+        XCTAssertTrue(moveBodies.allSatisfy { Self.jsonObject(Data($0.utf8))["category_id"] as? Int == 9 })
+    }
+
+    @MainActor
+    func testMinifluxDeleteMoveFailureDeletesNothingAndRollsBack() async throws {
+        let (store, container, context) = makeStore(miniflux)
+        defer { _ = container; FakeProviderProtocol.reset() }
+        let state = HostedCategoryMFState()
+        state.categories = [
+            HostedCategoryMFCategory(id: 1, title: "Tech"),
+            HostedCategoryMFCategory(id: 2, title: "Tech / News"),
+            HostedCategoryMFCategory(id: 9, title: "Uncategorized"),
+        ]
+        state.feeds = [
+            HostedCategoryMFFeed(id: 10, title: "A", url: "https://a.example/feed", categoryID: 1),
+            HostedCategoryMFFeed(id: 11, title: "B", url: "https://b.example/feed", categoryID: 2),
+        ]
+        state.failFeedPUT = [11]
+        installMinifluxFake(state)
+        let top = seedFeed(id: "miniflux:10", category: "Tech", in: context)
+        let nested = seedFeed(id: "miniflux:11", category: "Tech / News", in: context)
+        let article = seedArticle(id: "miniflux:110", feed: nested, moved: "Tech",
+                                  labels: ["Tech / News"], in: context)
+        try context.save()
+
+        do {
+            try await store.deleteCategory("Tech", in: context)
+            XCTFail("a refused delete must throw")
+        } catch let error as HostedCategoryError {
+            XCTAssertTrue((error.errorDescription ?? "").contains("nothing was changed on this device"),
+                          error.errorDescription ?? "")
+        }
+        XCTAssertEqual(top.category, "Tech")
+        XCTAssertEqual(nested.category, "Tech / News")
+        XCTAssertEqual(article.movedCategory, "Tech")
+        XCTAssertEqual(article.labels, ["Tech / News"])
+        XCTAssertTrue(recorded(method: "DELETE", pathPrefix: "/v1/categories/").isEmpty,
+                      "no category DELETE after a failed move")
+        let feedPuts = recorded(method: "PUT", pathPrefix: "/v1/feeds/")
+        XCTAssertEqual(feedPuts.count, 3, "first move, failed move, rollback of the first")
+        XCTAssertEqual(feedPuts.last?.request.url?.path, "/v1/feeds/10")
+        XCTAssertEqual(Self.jsonObject(feedPuts.last?.body ?? Data())["category_id"] as? Int, 1)
+        XCTAssertEqual(state.feeds.map(\.categoryID), [1, 2])
+        XCTAssertEqual(state.categories.count, 3)
+    }
+
+    @MainActor
+    func testOldReaderRenameTagUsesFullLabelsAndVerifies() async throws {
+        let (store, container, context) = makeStore(oldReader)
+        defer { _ = container; FakeProviderProtocol.reset() }
+        let state = HostedCategoryGRState()
+        state.subs = [
+            HostedCategoryGRSub(id: "feed/https://a.example/feed", title: "A",
+                                url: "https://a.example/feed", labels: ["Tech"]),
+            HostedCategoryGRSub(id: "feed/https://b.example/feed", title: "B",
+                                url: "https://b.example/feed", labels: ["Tech / News"]),
+        ]
+        installGReaderFake(state)
+        let top = seedFeed(id: "greader:theOldReader:feed/https://a.example/feed",
+                           category: "Tech", in: context)
+        let nested = seedFeed(id: "greader:theOldReader:feed/https://b.example/feed",
+                              category: "Tech / News", in: context)
+        let article = seedArticle(id: "greader:theOldReader:item1", feed: top, moved: "Tech",
+                                  labels: ["Tech / News"], in: context)
+        try context.save()
+
+        try await store.renameCategory(from: "Tech", to: "Gadgets", in: context)
+
+        XCTAssertEqual(top.category, "Gadgets")
+        XCTAssertEqual(nested.category, "Gadgets / News")
+        XCTAssertEqual(article.movedCategory, "Gadgets")
+        XCTAssertEqual(article.labels, ["Gadgets / News"])
+        XCTAssertEqual(state.subs.map(\.labels), [["Gadgets"], ["Gadgets / News"]])
+        let renames = recordedBodyStrings(method: "POST", pathPrefix: "/reader/api/0/rename-tag")
+        XCTAssertEqual(renames.count, 2)
+        XCTAssertTrue(renames[0].contains("s=user%2F-%2Flabel%2FTech"), renames[0])
+        XCTAssertTrue(renames[0].contains("dest=user%2F-%2Flabel%2FGadgets"), renames[0])
+        XCTAssertTrue(renames[1].contains("s=user%2F-%2Flabel%2FTech%20%2F%20News"), renames[1])
+        XCTAssertTrue(renames[1].contains("dest=user%2F-%2Flabel%2FGadgets%20%2F%20News"), renames[1])
+        // The subscription list was read before and after the writes.
+        XCTAssertEqual(recorded(method: "GET", pathPrefix: "/reader/api/0/subscription/list").count, 2)
+    }
+
+    @MainActor
+    func testBazQuxDisableTagKeepsFeedWithoutLabel() async throws {
+        let (store, container, context) = makeStore(bazQux)
+        defer { _ = container; FakeProviderProtocol.reset() }
+        let state = HostedCategoryGRState()
+        state.subs = [
+            HostedCategoryGRSub(id: "feed/https://a.example/feed", title: "A",
+                                url: "https://a.example/feed", labels: ["Tech"]),
+        ]
+        installGReaderFake(state)
+        let feed = seedFeed(id: "greader:bazqux:feed/https://a.example/feed",
+                            category: "Tech", in: context)
+        let article = seedArticle(id: "greader:bazqux:item1", feed: feed, moved: "Tech",
+                                  labels: ["Tech", "Other"], in: context)
+        try context.save()
+
+        try await store.deleteCategory("Tech", in: context)
+
+        XCTAssertEqual(feed.category, Category.uncategorized)
+        XCTAssertNil(article.movedCategory)
+        XCTAssertEqual(article.labels, ["Other"])
+        XCTAssertEqual(state.subs.count, 1, "the feed itself stays subscribed")
+        XCTAssertEqual(state.subs.first?.labels, [])
+        let disables = recordedBodyStrings(method: "POST", pathPrefix: "/reader/api/0/disable-tag")
+        XCTAssertEqual(disables, ["s=user%2F-%2Flabel%2FTech"])
+        XCTAssertTrue(recorded(method: "GET", pathPrefix: "/reader/api/0/subscription/list").count >= 2)
+    }
+
+    @MainActor
+    func testInoreaderRenameUsesBareDestAndRefusesNestedDestination() async throws {
+        let (store, container, context) = makeStore(inoreader)
+        defer { _ = container; FakeProviderProtocol.reset() }
+        let state = HostedCategoryGRState()
+        state.subs = [
+            HostedCategoryGRSub(id: "feed/https://a.example/feed", title: "A",
+                                url: "https://a.example/feed", labels: ["Tech"]),
+        ]
+        installGReaderFake(state)
+        let feed = seedFeed(id: "greader:inoreader:feed/https://a.example/feed",
+                            category: "Tech", in: context)
+        try context.save()
+
+        // A nested destination is refused before any network use.
+        do {
+            try await store.renameCategory(from: "Tech", to: "New / Sub", in: context)
+            XCTFail("a nested Inoreader destination must be refused")
+        } catch is HostedCategoryError {}
+        XCTAssertTrue(FakeProviderProtocol.recorded.isEmpty)
+        XCTAssertEqual(feed.category, "Tech")
+
+        try await store.renameCategory(from: "Tech", to: "Gadgets", in: context)
+        XCTAssertEqual(feed.category, "Gadgets")
+        XCTAssertEqual(state.subs.first?.labels, ["Gadgets"])
+        let renames = recordedBodyStrings(method: "POST", pathPrefix: "/reader/api/0/rename-tag")
+        XCTAssertEqual(renames.count, 1)
+        XCTAssertTrue(renames[0].contains("s=user%2F-%2Flabel%2FTech"), renames[0])
+        XCTAssertTrue(renames[0].contains("dest=Gadgets"), renames[0])
+        XCTAssertFalse(renames[0].contains("dest=user"), renames[0])
+    }
+
+    @MainActor
+    func testGReaderVerificationFailureRollsBackAndKeepsLocal() async throws {
+        let (store, container, context) = makeStore(oldReader)
+        defer { _ = container; FakeProviderProtocol.reset() }
+        let state = HostedCategoryGRState()
+        // The provider answers OK to rename-tag but never applies it.
+        state.ignoreRenames = true
+        state.subs = [
+            HostedCategoryGRSub(id: "feed/https://a.example/feed", title: "A",
+                                url: "https://a.example/feed", labels: ["Tech"]),
+        ]
+        installGReaderFake(state)
+        let feed = seedFeed(id: "greader:theOldReader:feed/https://a.example/feed",
+                            category: "Tech", in: context)
+        let article = seedArticle(id: "greader:theOldReader:item1", feed: feed, moved: "Tech",
+                                  labels: ["Tech"], in: context)
+        try context.save()
+
+        do {
+            try await store.renameCategory(from: "Tech", to: "Gadgets", in: context)
+            XCTFail("an unverified rename must throw")
+        } catch let error as HostedCategoryError {
+            XCTAssertTrue((error.errorDescription ?? "").contains("nothing was changed on this device"),
+                          error.errorDescription ?? "")
+        }
+        XCTAssertEqual(feed.category, "Tech")
+        XCTAssertEqual(article.movedCategory, "Tech")
+        XCTAssertEqual(article.labels, ["Tech"])
+        let renames = recordedBodyStrings(method: "POST", pathPrefix: "/reader/api/0/rename-tag")
+        XCTAssertEqual(renames.count, 2, "the rename and its rollback rename back")
+        XCTAssertTrue(renames[1].contains("s=user%2F-%2Flabel%2FGadgets"), renames[1])
+        XCTAssertTrue(renames[1].contains("dest=user%2F-%2Flabel%2FTech"), renames[1])
+    }
+
+    @MainActor
+    func testWrongAccountAndMissingAccountRefuseBeforeAnyChange() async throws {
+        // Hosted feeds of another account in the branch: the local
+        // feed in the same branch stays untouched too.
+        let (store, container, context) = makeStore(oldReader)
+        defer { _ = container; FakeProviderProtocol.reset() }
+        let hosted = seedFeed(id: "miniflux:7", category: "Tech", in: context)
+        let local = seedFeed(id: "https://local.example/feed", category: "Tech", in: context)
+        let article = seedArticle(id: "miniflux:70", feed: hosted, moved: "Tech",
+                                  labels: ["Tech"], in: context)
+        try context.save()
+        do {
+            try await store.renameCategory(from: "Tech", to: "Gadgets", in: context)
+            XCTFail("another account's category must be refused")
+        } catch is HostedCategoryError {}
+        do {
+            try await store.deleteCategory("Tech", in: context)
+            XCTFail("another account's category must be refused")
+        } catch is HostedCategoryError {}
+        XCTAssertTrue(FakeProviderProtocol.recorded.isEmpty)
+        XCTAssertEqual(hosted.category, "Tech")
+        XCTAssertEqual(local.category, "Tech")
+        XCTAssertEqual(article.movedCategory, "Tech")
+        XCTAssertEqual(article.labels, ["Tech"])
+
+        // No account signed in at all, fresh store and container.
+        let (signedOut, signedOutContainer, signedOutContext) = makeStore(nil)
+        defer { _ = signedOutContainer }
+        let orphan = seedFeed(id: "miniflux:7", category: "Tech", in: signedOutContext)
+        try signedOutContext.save()
+        do {
+            try await signedOut.renameCategory(from: "Tech", to: "Gadgets", in: signedOutContext)
+            XCTFail("a hosted category with no account must be refused")
+        } catch is HostedCategoryError {}
+        do {
+            try await signedOut.deleteCategory("Tech", in: signedOutContext)
+            XCTFail("a hosted category with no account must be refused")
+        } catch is HostedCategoryError {}
+        XCTAssertTrue(FakeProviderProtocol.recorded.isEmpty)
+        XCTAssertEqual(orphan.category, "Tech")
+    }
+
+    @MainActor
+    func testHostedUncategorizedRefusesRenameAndDelete() async throws {
+        let (store, container, context) = makeStore(miniflux)
+        defer { _ = container; FakeProviderProtocol.reset() }
+        let state = HostedCategoryMFState()
+        state.categories = [HostedCategoryMFCategory(id: 9, title: "Uncategorized")]
+        state.feeds = [
+            HostedCategoryMFFeed(id: 10, title: "A", url: "https://a.example/feed", categoryID: 9),
+        ]
+        installMinifluxFake(state)
+        let feed = seedFeed(id: "miniflux:10", category: "Uncategorized", in: context)
+        try context.save()
+        do {
+            try await store.renameCategory(from: "Uncategorized", to: "Inbox", in: context)
+            XCTFail("hosted Uncategorized must not rename")
+        } catch let error as HostedCategoryError {
+            XCTAssertTrue((error.errorDescription ?? "").contains("Move its feeds"),
+                          error.errorDescription ?? "")
+        }
+        do {
+            try await store.deleteCategory("Uncategorized", in: context)
+            XCTFail("hosted Uncategorized must not delete")
+        } catch is HostedCategoryError {}
+        XCTAssertTrue(FakeProviderProtocol.recorded.isEmpty)
+        XCTAssertEqual(feed.category, "Uncategorized")
+    }
+
+    @MainActor
+    func testLocalOnlyRenameDeleteAndUncategorizedStillWork() async throws {
+        let (store, container, context) = makeStore(nil)
+        defer { _ = container; FakeProviderProtocol.reset() }
+        let feed = seedFeed(id: "https://local.example/feed", category: "Tech / News", in: context)
+        let stray = seedFeed(id: "https://stray.example/feed", category: "Uncategorized", in: context)
+        let article = seedArticle(id: "https://local.example/1", feed: feed, moved: "Tech",
+                                  labels: ["Tech / News", "Other"], in: context)
+        try context.save()
+
+        try await store.renameCategory(from: "Tech", to: "Gadgets", in: context)
+        XCTAssertEqual(feed.category, "Gadgets / News")
+        XCTAssertEqual(article.movedCategory, "Gadgets")
+        XCTAssertEqual(article.labels, ["Gadgets / News", "Other"])
+
+        // Local-only Uncategorized renames and deletes as before.
+        try await store.renameCategory(from: "Uncategorized", to: "Inbox", in: context)
+        XCTAssertEqual(stray.category, "Inbox")
+        try await store.deleteCategory("Inbox", in: context)
+        XCTAssertEqual(stray.category, Category.uncategorized)
+
+        try await store.deleteCategory("Gadgets", in: context)
+        XCTAssertEqual(feed.category, Category.uncategorized)
+        XCTAssertNil(article.movedCategory)
+        XCTAssertEqual(article.labels, ["Other"])
+        XCTAssertTrue(FakeProviderProtocol.recorded.isEmpty, "local branches never touch the network")
+    }
+
+    @MainActor
+    func testStaleMinifluxMirrorRefusesBeforeAnyWrite() async throws {
+        let (store, container, context) = makeStore(miniflux)
+        defer { _ = container; FakeProviderProtocol.reset() }
+        let state = HostedCategoryMFState()
+        state.categories = [
+            HostedCategoryMFCategory(id: 1, title: "Tech"),
+            HostedCategoryMFCategory(id: 4, title: "Other"),
+            HostedCategoryMFCategory(id: 9, title: "Uncategorized"),
+        ]
+        // The server holds the feed, but under a different category
+        // than this device believes.
+        state.feeds = [
+            HostedCategoryMFFeed(id: 10, title: "A", url: "https://a.example/feed", categoryID: 4),
+        ]
+        installMinifluxFake(state)
+        let feed = seedFeed(id: "miniflux:10", category: "Tech", in: context)
+        try context.save()
+        do {
+            try await store.renameCategory(from: "Tech", to: "Gadgets", in: context)
+            XCTFail("a stale mirror must be refused")
+        } catch let error as HostedCategoryError {
+            XCTAssertTrue((error.errorDescription ?? "").contains("Sync first"),
+                          error.errorDescription ?? "")
+        }
+        do {
+            try await store.deleteCategory("Tech", in: context)
+            XCTFail("a stale mirror must be refused")
+        } catch is HostedCategoryError {}
+        XCTAssertEqual(feed.category, "Tech")
+        XCTAssertTrue(FakeProviderProtocol.recorded.allSatisfy {
+            $0.request.httpMethod == "GET"
+        }, "preflight reads only, no writes")
+    }
+}
