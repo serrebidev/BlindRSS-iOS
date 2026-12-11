@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.35
+
+A new RSS Log, so a feed that never arrived or keeps failing can be found instead of guessed at.
+
+- Settings, Diagnostics, RSS Log shows what importing, refreshing, and full-text recovery did, newest first under day headings. Every entry speaks its time, category, outcome, feed, reason, and address as one VoiceOver element. Filter to failures only or to one category, share or export the entries shown as plain text for a bug report, or clear the log behind a confirmation. It keeps the newest 500 entries and 30 days, on this device only.
+- OPML import no longer skips failures silently. It used to announce only "import complete" however many feeds died on the way in; now every feed gets a log line with its title, address, and outcome or exact reason, and completion announces how many imported, how many were already subscribed, and how many failed, pointing at the log. YouTube Takeout import gets the same audit, an OPML file with no feeds in it says so, and bulk imports no longer announce every single feed.
+- Refresh failures are logged too: a dead or refusing feed server, a hosted account sync failure, and a feed whose address cannot even be parsed, which previously refreshed never and said nothing. The same failure on every five-minute refresh is one counted line per day instead of hundreds, and a refresh with no internet connection is one line total, so neither can push an import audit out of the log. Full-text recovery failures, a site refusing the request or a page nothing could be pulled from, are logged the same way; "the feed already has the full article" is an answer, not a failure, and stays out.
+- Passwords, tokens, signed parameters, and cookies are removed from addresses and error messages before anything is logged, so a shared log never carries a private feed credential. Harmless parameters like a YouTube channel identifier stay, so the feed is still identifiable. One honest limit: a secret baked into a feed address path itself, as some private podcast feeds do, cannot be told from an ordinary path, so check a log before sharing it publicly if you subscribe to private feeds.
+- Verification note: the full unit test suite, including twelve new synthetic tests for the sanitizer, bounds, coalescing, export, and the real import, refresh, offline, and full-text paths against fake responses, passes on a local iOS simulator at this exact version. A device VoiceOver pass over the new screen has not been verified yet.
+
 ## 0.1.34
 
 Category rename and delete in Settings now change your hosted account too, not just this device.
