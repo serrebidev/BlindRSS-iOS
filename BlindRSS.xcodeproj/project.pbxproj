@@ -81,6 +81,10 @@
 		0000000000000000C0FFEE24 /* YouTubeLibrarySync.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE23 /* YouTubeLibrarySync.swift */; };
 		0000000000000000C0FFEE26 /* YouTubeBackfill.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE25 /* YouTubeBackfill.swift */; };
 		0000000000000000C0FFEE28 /* YouTubeBackfill.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE27 /* YouTubeBackfill.swift */; };
+		0000000000000000C0FFEE52 /* RSSLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE51 /* RSSLog.swift */; };
+		0000000000000000C0FFEE54 /* RSSLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE53 /* RSSLog.swift */; };
+		0000000000000000C0FFEE56 /* RSSLogViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE55 /* RSSLogViews.swift */; };
+		0000000000000000C0FFEE58 /* RSSLogTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE57 /* RSSLogTests.swift */; };
 		0000000000000000C0FFEE2A /* BackupViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE29 /* BackupViews.swift */; };
 		0000000000000000C0FFEE2C /* DiscussionViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE2B /* DiscussionViews.swift */; };
 		0000000000000000C0FFEE2E /* HostedPagingViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE2D /* HostedPagingViews.swift */; };
@@ -185,6 +189,10 @@
 		0000000000000000C0FFEE23 /* YouTubeLibrarySync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../BlindRSS/Services/YouTubeLibrarySync.swift"; sourceTree = "<group>"; };
 		0000000000000000C0FFEE25 /* YouTubeBackfill.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouTubeBackfill.swift; sourceTree = "<group>"; };
 		0000000000000000C0FFEE27 /* YouTubeBackfill.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../BlindRSS/Services/YouTubeBackfill.swift"; sourceTree = "<group>"; };
+		0000000000000000C0FFEE51 /* RSSLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RSSLog.swift; sourceTree = "<group>"; };
+		0000000000000000C0FFEE53 /* RSSLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../BlindRSS/Services/RSSLog.swift"; sourceTree = "<group>"; };
+		0000000000000000C0FFEE55 /* RSSLogViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RSSLogViews.swift; sourceTree = "<group>"; };
+		0000000000000000C0FFEE57 /* RSSLogTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RSSLogTests.swift; sourceTree = "<group>"; };
 		0000000000000000C0FFEE29 /* BackupViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupViews.swift; sourceTree = "<group>"; };
 		0000000000000000C0FFEE2B /* DiscussionViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscussionViews.swift; sourceTree = "<group>"; };
 		0000000000000000C0FFEE2D /* HostedPagingViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostedPagingViews.swift; sourceTree = "<group>"; };
@@ -283,6 +291,7 @@
 				0000000000000000C0FFEE1D /* ArticleNotifications.swift */,
 				0000000000000000C0FFEE21 /* YouTubeLibrarySync.swift */,
 				0000000000000000C0FFEE25 /* YouTubeBackfill.swift */,
+				0000000000000000C0FFEE51 /* RSSLog.swift */,
 			);
 			path = Services;
 			sourceTree = "<group>";
@@ -303,6 +312,7 @@
 				0000000000000000C0FFEE2B /* DiscussionViews.swift */,
 				0000000000000000C0FFEE2D /* HostedPagingViews.swift */,
 				A11E0000000000000000BF01 /* ReaderBlockViews.swift */,
+				0000000000000000C0FFEE55 /* RSSLogViews.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -349,6 +359,8 @@
 				0000000000000000C0FFEE3D /* YouTubeLibraryTests.swift */,
 				0000000000000000C0FFEE3F /* HostedOAuthPagingTests.swift */,
 				A11E0000000000000000BF02 /* ReaderBlockViews.swift */,
+				0000000000000000C0FFEE53 /* RSSLog.swift */,
+				0000000000000000C0FFEE57 /* RSSLogTests.swift */,
 			);
 			path = BlindRSSTests;
 			sourceTree = "<group>";
@@ -527,6 +539,8 @@
 				0000000000000000C0FFEE1E /* ArticleNotifications.swift in Sources */,
 				0000000000000000C0FFEE22 /* YouTubeLibrarySync.swift in Sources */,
 				0000000000000000C0FFEE26 /* YouTubeBackfill.swift in Sources */,
+				0000000000000000C0FFEE52 /* RSSLog.swift in Sources */,
+				0000000000000000C0FFEE56 /* RSSLogViews.swift in Sources */,
 				0000000000000000C0FFEE2A /* BackupViews.swift in Sources */,
 				0000000000000000C0FFEE2C /* DiscussionViews.swift in Sources */,
 				0000000000000000C0FFEE2E /* HostedPagingViews.swift in Sources */,
@@ -567,6 +581,8 @@
 				0000000000000000C0FFEE20 /* ArticleNotifications.swift in Sources */,
 				0000000000000000C0FFEE24 /* YouTubeLibrarySync.swift in Sources */,
 				0000000000000000C0FFEE28 /* YouTubeBackfill.swift in Sources */,
+				0000000000000000C0FFEE54 /* RSSLog.swift in Sources */,
+				0000000000000000C0FFEE58 /* RSSLogTests.swift in Sources */,
 				0000000000000000C0FFEE30 /* BackupTests.swift in Sources */,
 				0000000000000000C0FFEE32 /* CastTests.swift in Sources */,
 				0000000000000000C0FFEE34 /* YouTubeReaderTests.swift in Sources */,

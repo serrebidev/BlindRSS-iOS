@@ -31,11 +31,16 @@ final class LibraryStore {
     /// subscription tests run against fake providers, never a real
     /// account or the device Keychain (#8).
     private let hostedConfig: () -> HostedConfig?
+    /// Injectable beside the session so import and refresh tests
+    /// read their own log file, never the device one.
+    let rssLog: RSSLogStore
 
     init(session: URLSession = .shared,
-         hostedConfig: @escaping () -> HostedConfig? = { HostedConfig.load() }) {
+         hostedConfig: @escaping () -> HostedConfig? = { HostedConfig.load() },
+         rssLog: RSSLogStore = .shared) {
         self.session = session
         self.hostedConfig = hostedConfig
+        self.rssLog = rssLog
     }
 
     // MARK: Feeds
@@ -114,6 +119,41 @@ final class LibraryStore {
             Announcer.announce("Already subscribed to \(feed.title).")
         }
         return feed
+    }
+
+    /// One bulk import (OPML, YouTube Takeout) with an audit trail.
+    /// This used to be a `try?` per feed in the view: a dead server,
+    /// a refused hosted subscription, and a broken address all
+    /// vanished into "import complete", and nobody could say which
+    /// feeds never arrived. Every feed now gets an RSS log line with
+    /// its title, sanitized address, and outcome or reason, the
+    /// per-feed announcements stay quiet (hundreds of them helped
+    /// no one), and the caller announces the counts.
+    func importFeeds(_ items: [OPMLService.OPMLFeed], source: String,
+                     in context: ModelContext) async -> FeedImportOutcome {
+        var outcome = FeedImportOutcome()
+        for item in items {
+            let address = item.xmlURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lookup = FetchDescriptor<Feed>(
+                predicate: #Predicate { $0.id == address || $0.url == address })
+            let known = (try? context.fetch(lookup).first) != nil
+            do {
+                let feed = try await addFeed(urlString: item.xmlURL, category: item.category,
+                                             quiet: true, in: context)
+                if known { outcome.alreadySubscribed += 1 } else { outcome.imported += 1 }
+                rssLog.record(category: .feedImport, failed: false, feedTitle: feed.title,
+                              url: item.xmlURL,
+                              message: known
+                                  ? "\(source) import: already subscribed."
+                                  : "\(source) import: subscribed in \(CategoryPath.spoken(feed.category)).")
+            } catch {
+                outcome.failed += 1
+                rssLog.record(category: .feedImport, failed: true, feedTitle: item.title,
+                              url: item.xmlURL,
+                              message: "\(source) import failed. \(error.localizedDescription)")
+            }
+        }
+        return outcome
     }
 
     /// Moves a local feed to a folder by full path, so either of two
@@ -387,7 +427,11 @@ final class LibraryStore {
             await syncHosted(in: context)
             return
         }
-        guard let url = URL(string: feed.url) else { return }
+        guard let url = URL(string: feed.url) else {
+            rssLog.record(category: .refresh, failed: true, feedTitle: feed.title,
+                          url: feed.url, message: "The feed address is not a valid URL.")
+            return
+        }
         do {
             let parsed = try await fetchFeed(at: url)
             let merged = apply(parsed: parsed, to: feed, in: context)
@@ -415,6 +459,9 @@ final class LibraryStore {
             sync.quiet = quiet
             return try await sync.sync(config: config, in: context)
         } catch {
+            rssLog.record(category: .refresh, failed: true, feedTitle: config.kind.title,
+                          url: config.baseURL,
+                          message: "Account sync failed. \(error.localizedDescription)")
             if !quiet { Announcer.announce("Sync failed. \(error.localizedDescription)") }
             return 0
         }
@@ -446,6 +493,20 @@ final class LibraryStore {
         feed.lastError = error.localizedDescription
         feed.lastErrorAt = Date()
         feed.consecutiveFailures += 1
+        // The feed row keeps only the latest error; the log keeps the
+        // history, with a five-minute refresh coalesced into one
+        // counted line per day instead of hundreds of twins.
+        if let urlError = error as? URLError,
+           urlError.code == .notConnectedToInternet || urlError.code == .dataNotAllowed {
+            // No connection is one fact, not one per feed: hundreds of
+            // identical offline lines would push the import audit and
+            // every real failure out of a 500-line log in one refresh.
+            rssLog.record(category: .refresh, failed: true,
+                          message: "Refresh could not reach the internet. \(urlError.localizedDescription)")
+        } else {
+            rssLog.record(category: .refresh, failed: true, feedTitle: feed.title,
+                          url: feed.url, message: error.localizedDescription)
+        }
     }
 
     /// Refresh-all fetches and parses up to 8 feeds at a time (desktop
@@ -489,8 +550,16 @@ final class LibraryStore {
             }
         }
         let feedsByID = Dictionary(localFeeds.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let jobs: [(Feed, URL)] = localFeeds.compactMap { feed in
-            URL(string: feed.url).map { (feed, $0) }
+        var jobs: [(Feed, URL)] = []
+        for feed in localFeeds {
+            if let url = URL(string: feed.url) {
+                jobs.append((feed, url))
+            } else {
+                // Dropped silently before: a feed whose address cannot
+                // even be parsed refreshed never and said nothing.
+                rssLog.record(category: .refresh, failed: true, feedTitle: feed.title,
+                              url: feed.url, message: "The feed address is not a valid URL.")
+            }
         }
         await withTaskGroup(of: (String, Result<ParsedFeed, Error>).self) { group in
             var index = 0

@@ -381,6 +381,14 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    NavigationLink { RSSLogView() } label: { Label("RSS Log", systemImage: "list.bullet.rectangle") }
+                        .accessibilityHint("Shows what importing, refreshing, and full-text recovery did, including which feeds failed and why. Entries can be shared as text for a bug report.")
+                } header: {
+                    Text("Diagnostics")
+                        .accessibilityAddTraits(.isHeader)
+                }
+
+                Section {
                     Text("BlindRSS for iOS \(appVersion)")
                         .accessibilityLabel("BlindRSS for iOS version \(appVersion)")
                     Link("BlindRSS on GitHub", destination: URL(string: "https://github.com/serrebidev/BlindRSS-iOS")!)
@@ -453,15 +461,16 @@ struct SettingsView: View {
             Announcer.announce("No YouTube subscriptions found in that Takeout file.")
             return
         }
-        let existing = Set(feeds.map(\.url))
-        let fresh = entries.filter { !existing.contains($0.feedURL) }
-        Announcer.announce("Found \(entries.count) YouTube feeds. Importing \(fresh.count) new ones.")
+        Announcer.announce("Found \(entries.count) YouTube feeds. Importing.")
         Task {
-            var added = 0
-            for entry in fresh {
-                if (try? await LibraryStore().addFeed(urlString: entry.feedURL, in: context)) != nil { added += 1 }
-            }
-            Announcer.announce("YouTube Takeout import complete. \(added) subscriptions added.")
+            // Same audited path as OPML: every channel gets an RSS log
+            // line, already-subscribed ones included, instead of the
+            // failures vanishing into a count of what was added.
+            let outcome = await LibraryStore().importFeeds(
+                entries.map { OPMLService.OPMLFeed(title: $0.title, xmlURL: $0.feedURL,
+                                                   category: Category.uncategorized) },
+                source: "YouTube Takeout", in: context)
+            Announcer.announce(outcome.announcement(source: "YouTube Takeout"))
         }
     }
 
@@ -471,12 +480,16 @@ struct SettingsView: View {
               let data = try? Data(contentsOf: url) else { return }
         defer { url.stopAccessingSecurityScopedResource() }
         let parsed = OPMLService.parse(data: data)
+        guard !parsed.isEmpty else {
+            RSSLogStore.shared.record(category: .feedImport, failed: true,
+                                      message: "OPML import failed. No feeds were found in that file.")
+            Announcer.announce("No feeds found in that OPML file. See Settings, Diagnostics, RSS Log.")
+            return
+        }
         Announcer.announce("Found \(parsed.count) feeds in OPML file. Importing.")
         Task {
-            for item in parsed {
-                _ = try? await LibraryStore().addFeed(urlString: item.xmlURL, category: item.category, in: context)
-            }
-            Announcer.announce("OPML import complete.")
+            let outcome = await LibraryStore().importFeeds(parsed, source: "OPML", in: context)
+            Announcer.announce(outcome.announcement(source: "OPML"))
         }
     }
 }

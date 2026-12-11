@@ -67,7 +67,7 @@ enum DownloadService {
 /// Full-text recovery (desktop Full-Text Article Recovery) and feed
 /// discovery (desktop Detecting Feeds on a Page).
 enum FullTextService {
-    enum Failure: LocalizedError {
+    enum Failure: LocalizedError, Equatable {
         case noLink
         case httpStatus(Int)
         case noArticle
@@ -96,13 +96,44 @@ enum FullTextService {
         var videoURL: URL?
     }
 
+    /// Injectable so tests read their own log file, never the device one.
+    static var rssLog: RSSLogStore = .shared
+
+    /// Recovery with its failures in the RSS log. "The feed already
+    /// has the full article" and "no web page" are answers, not
+    /// failures, and stay out; a refusing site or a page nothing
+    /// could be pulled from is exactly what a bug report needs.
+    /// Reader, prefetch, and Siri all come through here, and the
+    /// log coalesces repeats of the same article inside a day.
+    static func fetchFullText(articleID: String, url: String, feedText: String,
+                              transcribeVideo: Bool = false) async throws -> FullText {
+        do {
+            return try await recoverFullText(articleID: articleID, url: url, feedText: feedText,
+                                             transcribeVideo: transcribeVideo)
+        } catch let failure as Failure {
+            if failure != .notLonger, failure != .noLink {
+                rssLog.record(category: .fullText, failed: true, url: url,
+                              message: failure.localizedDescription)
+            }
+            throw failure
+        } catch {
+            // A cancelled prefetch is the app changing its mind, not a
+            // site failing anyone.
+            if !(error is CancellationError), (error as? URLError)?.code != .cancelled {
+                rssLog.record(category: .fullText, failed: true, url: url,
+                              message: error.localizedDescription)
+            }
+            throw error
+        }
+    }
+
     /// `transcribeVideo` is for the reader and Apple Intelligence asking
     /// directly: a video page with only a caption of text yields the
     /// caption plus an on-device transcript of the video (iOS 26 speech
     /// recognition), and the video itself so it can be played. List
     /// prefetching leaves it off and never downloads video.
-    static func fetchFullText(articleID: String, url: String, feedText: String,
-                              transcribeVideo: Bool = false) async throws -> FullText {
+    private static func recoverFullText(articleID: String, url: String, feedText: String,
+                                        transcribeVideo: Bool = false) async throws -> FullText {
         FTRRuleStore.refreshIfStale()
         // One deadline for the whole recovery (issue #63): every source
         // and fallback below shares it.
