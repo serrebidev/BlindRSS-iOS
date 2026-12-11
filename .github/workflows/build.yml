@@ -6,6 +6,15 @@ name: Build
 # automatic triggers.
 on:
   workflow_dispatch:
+    inputs:
+      verified_sha:
+        description: >-
+          Full SHA already test-green for this exact head (Mac or an earlier
+          run). Tests are skipped only if it equals the dispatched SHA.
+          Leave empty to run the full test suite.
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write
@@ -30,12 +39,40 @@ jobs:
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
           xcodebuild -version
 
+      - name: Reject mismatched verified_sha
+        if: ${{ inputs.verified_sha != '' && inputs.verified_sha != github.sha }}
+        env:
+          VERIFIED_SHA: ${{ inputs.verified_sha }}
+        run: |
+          echo "verified_sha $VERIFIED_SHA is not this head $GITHUB_SHA."
+          echo "Refusing to guess. Dispatch again with the correct SHA, or leave it empty to run tests."
+          exit 1
+
+      - name: Tests already green at this head
+        if: ${{ inputs.verified_sha == github.sha }}
+        run: echo "Skipping unit tests. Caller verified this exact SHA $GITHUB_SHA green."
+
+      # SwiftPM checkouts only (YouTubeKit, GoogleCast). No DerivedData cache:
+      # stale build products are a correctness risk for a signed release.
+      # Keyed on the project file, which holds the package requirements;
+      # there is no committed Package.resolved. xcodebuild re-resolves if
+      # requirements changed, so a prefix restore is safe.
+      - name: SwiftPM cache
+        uses: actions/cache@v5
+        with:
+          path: SourcePackages
+          key: spm-${{ runner.os }}-${{ hashFiles('BlindRSS.xcodeproj/project.pbxproj') }}
+          restore-keys: |
+            spm-${{ runner.os }}-
+
       - name: Unit tests
+        if: ${{ inputs.verified_sha != github.sha }}
         run: |
           set -o pipefail
           DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for devices in json.load(sys.stdin)["devices"].values() for d in devices if d["name"].startswith("iPhone")))')
           xcodebuild -project BlindRSS.xcodeproj -scheme BlindRSS -configuration Debug \
             -destination "platform=iOS Simulator,id=$DEVICE" \
+            -clonedSourcePackagesDirPath SourcePackages \
             CODE_SIGNING_ALLOWED=NO test 2>&1 | tee test.log | tail -60 || {
               # Compiler errors scroll out of the tail above; list them.
               grep -E ": error: " test.log | sort -u | head -50 || true
@@ -45,23 +82,6 @@ jobs:
           # test must never look like a pass (issue #62).
           echo "Skipped tests:"; grep -E "Test case .* skipped" test.log || echo "  none"
           grep -E "FullTextAuditTests" test.log || true
-
-      - name: Accessibility check (a11y-check, CVS Health)
-        continue-on-error: true
-        run: |
-          git clone --depth 1 https://github.com/cvs-health/ios-swiftui-accessibility-techniques.git "$RUNNER_TEMP/cvs"
-
-      - name: a11y-check build cache
-        uses: actions/cache@v5
-        with:
-          path: ${{ runner.temp }}/cvs/a11y-check/.build
-          key: a11ycheck-${{ runner.os }}-v2
-
-      - name: Run a11y-check
-        continue-on-error: true
-        run: |
-          cd "$RUNNER_TEMP/cvs/a11y-check" && swift build -c release 2>&1 | tail -3
-          "$RUNNER_TEMP/cvs/a11y-check/.build/release/a11y-check" "$GITHUB_WORKSPACE/BlindRSS" | tee "$GITHUB_WORKSPACE/a11y-report.txt"
 
       # The owner's Apple Development certificate (the one AltStore made),
       # from repo secrets. No provisioning profile: AltStore re-signs on
@@ -107,6 +127,7 @@ jobs:
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           xcodebuild -project BlindRSS.xcodeproj -scheme BlindRSS -configuration Release \
             -destination "generic/platform=iOS" -derivedDataPath build \
+            -clonedSourcePackagesDirPath SourcePackages \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build 2>&1 | tee build.log | tail -40
           # Compiler warnings are lost in the tail above; list them once.
           grep -E ": warning: " build.log | sort -u | head -50 || true
@@ -135,7 +156,6 @@ jobs:
           name: ipa
           path: |
             *.ipa
-            a11y-report.txt
           if-no-files-found: warn
 
       - name: Release
@@ -156,3 +176,42 @@ jobs:
             curl -sf -o /dev/null -H "$H" -F "attachment=@$f" "$API/releases/$id/assets?name=$f"
             echo "Uploaded $f"
           done
+
+  # Advisory only. This used to sit between tests and signing and added
+  # 7 to 8 minutes to every release while never being allowed to fail it.
+  # Now it runs beside the build job and cannot block the IPA or publish.
+  a11y:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Xcode
+        run: |
+          XCODE="$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)"
+          export DEVELOPER_DIR="$XCODE/Contents/Developer"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+
+      - name: Accessibility check (a11y-check, CVS Health)
+        run: |
+          git clone --depth 1 https://github.com/cvs-health/ios-swiftui-accessibility-techniques.git "$RUNNER_TEMP/cvs"
+
+      - name: a11y-check build cache
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/cvs/a11y-check/.build
+          key: a11ycheck-${{ runner.os }}-v2
+
+      - name: Run a11y-check
+        run: |
+          cd "$RUNNER_TEMP/cvs/a11y-check" && swift build -c release 2>&1 | tail -3
+          "$RUNNER_TEMP/cvs/a11y-check/.build/release/a11y-check" "$GITHUB_WORKSPACE/BlindRSS" | tee "$GITHUB_WORKSPACE/a11y-report.txt"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: a11y-report
+          path: a11y-report.txt
+          if-no-files-found: warn
