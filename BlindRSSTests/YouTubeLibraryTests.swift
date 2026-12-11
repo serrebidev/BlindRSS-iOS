@@ -360,11 +360,15 @@ final class YouTubeLibraryTests: XCTestCase {
 
     /// Finding 2: a failed attempt backs off for the full
     /// interval instead of being due again immediately.
-    func testSyncSettingsFailureBackoff() {
+    func testSyncSettingsFailureBackoff() throws {
         YouTubeSyncSettings.isEnabled = true
         let now = Date()
         YouTubeSyncSettings.recordFailure("boom", at: now)
-        XCTAssertEqual(YouTubeSyncSettings.lastAttemptAt, now)
+        // The stamp round-trips through seconds-since-1970 in
+        // UserDefaults, which can differ from `now` by a double ULP;
+        // exact Date equality would fail about half the time.
+        let attempted = try XCTUnwrap(YouTubeSyncSettings.lastAttemptAt)
+        XCTAssertEqual(attempted.timeIntervalSince(now), 0, accuracy: 0.001)
         XCTAssertFalse(YouTubeSyncSettings.isDue(now: now))
         XCTAssertFalse(YouTubeSyncSettings.isDue(now: now.addingTimeInterval(YouTubeSyncSettings.intervalSeconds - 1)))
         XCTAssertTrue(YouTubeSyncSettings.isDue(now: now.addingTimeInterval(YouTubeSyncSettings.intervalSeconds + 1)))

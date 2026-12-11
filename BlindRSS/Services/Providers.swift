@@ -52,6 +52,17 @@ enum HostedTokenStore {
     private static let service = "org.serrebidev.BlindRSS.hosted"
     private static let account = "hostedToken"
 
+    /// Process-lifetime fallback for a refused Keychain write (an
+    /// unsigned simulator build reports errSecMissingEntitlement):
+    /// the value is kept only in memory, never on disk, so a token
+    /// rotation mid-sync is not lost just because SecItemAdd failed.
+    /// Writes still report false on this path, so callers never
+    /// commit account metadata or drop a legacy token for a value
+    /// that is not durably stored; a later successful Keychain
+    /// write replaces the fallback.
+    private static var memoryFallbacks: [String: String] = [:]
+    private static let fallbackLock = NSLock()
+
     private static func query(account: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: service,
@@ -61,6 +72,10 @@ enum HostedTokenStore {
     static func read() -> String? { read(account: account) }
 
     static func read(account: String) -> String? {
+        fallbackLock.lock()
+        let fallback = memoryFallbacks[account]
+        fallbackLock.unlock()
+        if let fallback { return fallback }
         var query = self.query(account: account)
         query[kSecReturnData as String] = true
         var item: CFTypeRef?
@@ -76,17 +91,33 @@ enum HostedTokenStore {
     static func write(_ value: String, account: String) -> Bool {
         let query = self.query(account: account)
         SecItemDelete(query as CFDictionary)
-        guard !value.isEmpty else { return true }
+        guard !value.isEmpty else {
+            fallbackLock.lock()
+            memoryFallbacks.removeValue(forKey: account)
+            fallbackLock.unlock()
+            return true
+        }
         guard let data = value.data(using: .utf8) else { return false }
         var attributes = query
         attributes[kSecValueData as String] = data
         attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        return SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess
+        let stored = SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess
+        fallbackLock.lock()
+        if stored {
+            memoryFallbacks.removeValue(forKey: account)
+        } else {
+            memoryFallbacks[account] = value
+        }
+        fallbackLock.unlock()
+        return stored
     }
 
     static func clear() { clear(account: account) }
 
     static func clear(account: String) {
+        fallbackLock.lock()
+        memoryFallbacks.removeValue(forKey: account)
+        fallbackLock.unlock()
         SecItemDelete(query(account: account) as CFDictionary)
     }
 }
@@ -198,8 +229,13 @@ struct HostedConfig {
     @discardableResult
     static func saveOAuthTokens(accessToken: String, refreshToken: String,
                                 expiresAt: Date?) -> Bool {
-        guard HostedTokenStore.write(accessToken),
-              InoreaderCredentialStore.writeRefreshToken(refreshToken) else { return false }
+        // Both writes run even when one is refused (a refused
+        // Keychain write falls back to memory in HostedTokenStore):
+        // short-circuiting would drop the rotated refresh token
+        // whenever the access-token write alone failed.
+        let accessStored = HostedTokenStore.write(accessToken)
+        let refreshStored = InoreaderCredentialStore.writeRefreshToken(refreshToken)
+        guard accessStored, refreshStored else { return false }
         let defaults = UserDefaults.standard
         if let expiresAt {
             defaults.set(expiresAt.timeIntervalSince1970, forKey: "hosted.inoreaderTokenExpiresAt")
@@ -460,6 +496,25 @@ final class HostedSync {
     init(session: URLSession = .shared) { self.session = session }
     /// Automatic refreshes stay silent; LibraryStore speaks the total.
     var quiet = false
+
+    /// The config a refresh produced during this operation, keyed by
+    /// the config it was refreshed from. Callers pass their original
+    /// (pre-rotation) config to every request of a sync, so without
+    /// this each later request would refresh again — with the
+    /// already-rotated-out refresh token. The in-memory entry is
+    /// authoritative for the rest of the operation; the Keychain
+    /// copy serves later operations.
+    private var refreshedOAuthConfig: (source: HostedConfig, refreshed: HostedConfig)?
+
+    private func cachedRefreshedConfig(for config: HostedConfig) -> HostedConfig? {
+        guard let entry = refreshedOAuthConfig,
+              entry.source.kind == config.kind,
+              entry.source.inoreaderAppID == config.inoreaderAppID,
+              entry.source.inoreaderAppKey == config.inoreaderAppKey,
+              entry.source.inoreaderRefreshToken == config.inoreaderRefreshToken
+        else { return nil }
+        return entry.refreshed
+    }
 
     private func announce(_ message: String) {
         if !quiet { Announcer.announce(message) }
@@ -1570,6 +1625,7 @@ final class HostedSync {
                 appID: config.inoreaderAppID, appKey: config.inoreaderAppKey,
                 refreshToken: config.inoreaderRefreshToken)
         } catch HostedLoginError.invalidGrant(_) {
+            refreshedOAuthConfig = nil
             // Only the stored account is signed out: a candidate
             // being validated in Settings (validate-then-commit,
             // #13) must not clear a previously working account's
@@ -1659,14 +1715,19 @@ final class HostedSync {
     private func perform(config: HostedConfig, path: String, method: String,
                          json: [String: Any]? = nil,
                          form: [(String, String)]? = nil) async throws -> Data {
-        var effective = config
-        var refreshed = false
+        // A refresh earlier in this operation already rotated the
+        // tokens: reuse its config instead of refreshing again with
+        // the caller's pre-rotation refresh token.
+        let cached = cachedRefreshedConfig(for: config)
+        var effective = cached ?? config
+        var refreshed = cached != nil
         // Inoreader OAuth (#6): a token past its expiry is refreshed
         // before the request goes out, so syncs do not fail on a
         // schedule the provider set.
-        if Self.usesInoreaderOAuth(config), !config.inoreaderRefreshToken.isEmpty,
-           Self.inoreaderTokenIsStale(config) {
-            effective = try await refreshedInoreaderConfig(config)
+        if Self.usesInoreaderOAuth(effective), !effective.inoreaderRefreshToken.isEmpty,
+           Self.inoreaderTokenIsStale(effective) {
+            effective = try await refreshedInoreaderConfig(effective)
+            refreshedOAuthConfig = (source: config, refreshed: effective)
             refreshed = true
         }
         do {
@@ -1676,7 +1737,13 @@ final class HostedSync {
             && Self.usesInoreaderOAuth(config) && !config.inoreaderRefreshToken.isEmpty {
             // Refresh exactly once and retry exactly once (#6): a
             // second 401 is the provider's answer, not a loop.
-            let refreshedConfig = try await refreshedInoreaderConfig(config)
+            let refreshedConfig: HostedConfig
+            if let cached = cachedRefreshedConfig(for: config) {
+                refreshedConfig = cached
+            } else {
+                refreshedConfig = try await refreshedInoreaderConfig(config)
+                refreshedOAuthConfig = (source: config, refreshed: refreshedConfig)
+            }
             return try await rawPerform(config: refreshedConfig, path: path, method: method,
                                         json: json, form: form)
         }
