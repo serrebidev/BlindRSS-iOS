@@ -1823,6 +1823,22 @@ final class HostedSync {
         return restored
     }
 
+    /// A rollback is only claimed when a fresh subscription list
+    /// proves every expected feed is back under its original
+    /// label: rename-tag, disable-tag, and subscription edits can
+    /// all answer a bare OK for a refusal, so a successful send
+    /// alone proves nothing.
+    private func verifyGReaderRestored(_ expected: [GReaderExpected],
+                                       config: HostedConfig) async -> Bool {
+        guard let after = try? await gReaderSubscriptions(config: config) else { return false }
+        for item in expected {
+            guard let sub = after.subscriptions.first(where: { $0.id == item.streamID }),
+                  gReaderLabels(sub).map(CategoryPath.normalized).contains(item.oldLabel)
+            else { return false }
+        }
+        return true
+    }
+
     private func renameGReaderCategory(branch: String, to newName: String,
                                        localFeeds: [HostedCategoryFeed],
                                        config: HostedConfig) async throws {
@@ -1856,7 +1872,8 @@ final class HostedSync {
                 }
             }
         } catch {
-            if await rollbackGReaderRenames(completed, branch: branch, to: newName, config: config) {
+            let sentBack = await rollbackGReaderRenames(completed, branch: branch, to: newName, config: config)
+            if sentBack, await verifyGReaderRestored(preflight.expected, config: config) {
                 throw HostedCategoryError.failedRolledBack(
                     config.kind.title, CategoryPath.spoken(branch), "rename")
             }
@@ -1901,7 +1918,7 @@ final class HostedSync {
                     restored = false
                 }
             }
-            if restored {
+            if restored, await verifyGReaderRestored(preflight.expected, config: config) {
                 throw HostedCategoryError.failedRolledBack(
                     config.kind.title, CategoryPath.spoken(branch), "delete")
             }
