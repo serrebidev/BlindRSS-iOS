@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.36
+
+BlindRSS opens much faster on a large library.
+
+- Since 0.1.33 the app prepared a row for every article in the list before its first screen could respond, so a big library could leave it looking stuck at launch. Only the rows on screen are prepared now, as in 0.1.30.
+- The unread and favorite counts and the article categories in the feed list are now worked out in the background. VoiceOver leaves a count out until it is known, then speaks it as before, and counts still update after you read, favorite, or refresh.
+- Sorting an article list reads each article once instead of at every comparison.
+- Verification note: with 20,000 test articles on an iPhone 17 Pro simulator, the time until the app responds fell from about 45 seconds to about 6. The full unit test suite passes on a local iOS simulator. It has not been timed on a real iPhone, and a very large library still takes a few seconds to open.
+
 ## 0.1.35
 
 A new RSS Log, so a feed that never arrived or keeps failing can be found instead of guessed at.
