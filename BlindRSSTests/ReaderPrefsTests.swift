@@ -2,6 +2,7 @@
 // This file is part of BlindRSS
 // SPDX-License-Identifier: MIT
 
+import SwiftData
 import XCTest
 
 /// Issue #14 (persisted article sorting) and issue #13 (target
@@ -122,6 +123,68 @@ final class ReaderPrefsTests: XCTestCase {
         let sorted = ArticleSorting.sorted([older, newer], preference: .defaultPreference)
         XCTAssertEqual(sorted.map(\.id), ["a2", "a1"])
         XCTAssertEqual(newer.sortValues.feedTitle, "Daily")
+    }
+
+    // MARK: Feed list summary
+
+    @MainActor
+    func testLibrarySummaryCountsAndCategories() async throws {
+        let container = try ModelContainer(for: Feed.self, Article.self, Chapter.self,
+                                           configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let context = container.mainContext
+        let feed = Feed(id: "f1", url: "https://x.example/feed", title: "Daily")
+        let quiet = Feed(id: "f2", url: "https://y.example/feed", title: "Quiet")
+        context.insert(feed)
+        context.insert(quiet)
+        for index in 0..<5 {
+            let article = Article(id: "a\(index)", title: "T", url: "", content: "",
+                                  isRead: index >= 3, isFavorite: index == 4)
+            context.insert(article)
+            article.feed = feed
+            if index == 0 { article.movedCategory = "Moved" }
+            if index == 4 { article.labels = ["Label A", "Label B"] }
+        }
+        try context.save()
+
+        let summary = await LibrarySummary.load(from: container)
+        XCTAssertEqual(summary.unread, 3)
+        XCTAssertEqual(summary.favorites, 1)
+        XCTAssertEqual(summary.unreadByFeed[feed.persistentModelID], 3)
+        XCTAssertNil(summary.unreadByFeed[quiet.persistentModelID])
+        XCTAssertEqual(summary.articleCategories, ["Moved", "Label A", "Label B"])
+    }
+
+    /// Feeds and articles deleted while the scan runs must not trap it.
+    @MainActor
+    func testLibrarySummarySurvivesConcurrentDeletes() async throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: "summary-\(UUID().uuidString).store")
+        let container = try ModelContainer(for: Feed.self, Article.self, Chapter.self,
+                                           configurations: ModelConfiguration(url: url))
+        let context = container.mainContext
+        var feeds: [Feed] = []
+        for index in 0..<40 {
+            let feed = Feed(id: "f\(index)", url: "https://x.example/\(index)", title: "F")
+            context.insert(feed)
+            feeds.append(feed)
+            for item in 0..<100 {
+                let article = Article(id: "\(index)-\(item)", title: "T", url: "", content: "body")
+                context.insert(article)
+                article.feed = feed
+            }
+        }
+        try context.save()
+
+        let scans = Task.detached {
+            for _ in 0..<40 { _ = await LibrarySummary.load(from: container) }
+        }
+        for feed in feeds {
+            context.delete(feed)
+            try context.save()
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        await scans.value
+        let summary = await LibrarySummary.load(from: container)
+        XCTAssertEqual(summary.unread, 0)
     }
 
     // MARK: Sorting: persistence decoding

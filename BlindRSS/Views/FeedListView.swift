@@ -25,42 +25,12 @@ struct FeedListView: View {
 
     @Binding var selection: SidebarItem?
 
-    /// Unread and favorite counts for the whole library in one pass.
-    /// Body computes this once per render and hands it to every row; it
-    /// used to be a computed property read three times per row, so 698
-    /// feeds meant about 2,000 full-library passes per render.
-    private struct Counts {
-        var unreadByFeedID: [String: Int] = [:]
-        var unread = 0
-        var favorites = 0
-        var errors = 0
-    }
-
-    private func libraryCounts() -> Counts {
-        var counts = Counts()
-        // Counted in the store, never by walking the object graph: the old
-        // loop faulted every article of every feed — full text included —
-        // into memory on the main thread at first render, which is what
-        // made the app slow to open on a large library.
-        counts.favorites = (try? context.fetchCount(
-            FetchDescriptor<Article>(predicate: #Predicate { $0.isFavorite }))) ?? 0
-        // One light fetch of the unread set (relationship only, no text
-        // columns) serves both the total and the per-feed badges.
-        var unreadDescriptor = FetchDescriptor<Article>(predicate: #Predicate { !$0.isRead })
-        unreadDescriptor.propertiesToFetch = [\.feed]
-        let unreadArticles = (try? context.fetch(unreadDescriptor)) ?? []
-        counts.unread = unreadArticles.count
-        for article in unreadArticles {
-            if let feedID = article.feed?.id {
-                counts.unreadByFeedID[feedID, default: 0] += 1
-            }
-        }
-        for feed in feeds where feed.lastError != nil { counts.errors += 1 }
-        return counts
-    }
+    /// Nil until the first scan finishes, so nothing is spoken or shown
+    /// as a count before it is known.
+    @State private var summary: LibrarySummary?
+    @State private var summaryRevision = 0
 
     var body: some View {
-        let counts = libraryCounts()
         let folders = CategoryPath.folders(for: feeds)
         VStack(spacing: 0) {
             if isPhone {
@@ -109,7 +79,7 @@ struct FeedListView: View {
                         Label(view.title, systemImage: view.systemImage)
                             .tag(SidebarItem.library(view))
                             .accessibilityLabel(view.title)
-                            .accessibilityValue(badgeValue(for: view, counts: counts))
+                            .accessibilityValue(badgeValue(for: view))
                             .accessibilityAddTraits(.isButton)
                     }
                 } header: {
@@ -158,7 +128,7 @@ struct FeedListView: View {
                     Section {
                         ForEach(folders) { folder in
                             CategoryFolderView(folder: folder) { feed in
-                                AnyView(feedRow(feed, unread: counts.unreadByFeedID[feed.id] ?? 0))
+                                AnyView(feedRow(feed, unread: summary.map { $0.unreadByFeed[feed.persistentModelID] ?? 0 }))
                             }
                         }
                     } header: {
@@ -171,6 +141,16 @@ struct FeedListView: View {
             .contentMargins(.top, isPhone ? 0 : nil, for: .scrollContent)
         }
         .listStyle(.sidebar)
+        .onReceive(NotificationCenter.default.publisher(for: ModelContext.didSave)
+            .receive(on: RunLoop.main)) { _ in summaryRevision += 1 }
+        .task(id: summaryRevision) {
+            // Saves come in bursts during a refresh; scan once they settle.
+            if summary != nil { try? await Task.sleep(for: .milliseconds(300)) }
+            guard !Task.isCancelled else { return }
+            let loaded = await LibrarySummary.load(from: context.container)
+            guard !Task.isCancelled || summary == nil else { return }
+            summary = loaded
+        }
         .refreshable {
             await store.refreshAll(feeds: feeds, in: context)
         }
@@ -212,17 +192,7 @@ struct FeedListView: View {
     /// Every category an article can be browsed under: feed categories
     /// plus rule/delete moves and labels.
     private func articleCategories() -> [String] {
-        var names = Set<String>()
-        for feed in feeds { names.insert(feed.category) }
-        // Moves and labels live on articles, but only those two columns
-        // are fetched — the old walk faulted every article's full text
-        // into memory on every render, a second full-library pass at open.
-        var descriptor = FetchDescriptor<Article>()
-        descriptor.propertiesToFetch = [\.movedCategory, \.labels]
-        for article in (try? context.fetch(descriptor)) ?? [] {
-            if let moved = article.movedCategory { names.insert(moved) }
-            names.formUnion(article.labels)
-        }
+        let names = (summary?.articleCategories ?? []).union(feeds.map(\.category))
         // Ancestors too: Tech is browsable even when every feed
         // sits in Tech / News, and opening it shows the branch.
         return CategoryPath.allPaths(Array(names))
@@ -266,24 +236,26 @@ struct FeedListView: View {
         }
     }
 
-    private func badgeValue(for view: LibrarySelection, counts: Counts) -> String {
+    private func badgeValue(for view: LibrarySelection) -> String {
         switch view {
         case .unread:
-            return counts.unread > 0 ? "\(counts.unread) unread" : ""
+            guard let summary, summary.unread > 0 else { return "" }
+            return "\(summary.unread) unread"
         case .favorites:
-            return "\(counts.favorites) favorites"
+            return summary.map { "\($0.favorites) favorites" } ?? ""
         case .errors:
-            return counts.errors > 0 ? "\(counts.errors) feeds with errors" : ""
+            let errors = feeds.filter { $0.lastError != nil }.count
+            return errors > 0 ? "\(errors) feeds with errors" : ""
         default: return ""
         }
     }
 
     @ViewBuilder
-    private func feedRow(_ feed: Feed, unread: Int) -> some View {
+    private func feedRow(_ feed: Feed, unread: Int?) -> some View {
         HStack {
             Text(feed.title)
             Spacer()
-            if unread > 0 {
+            if let unread, unread > 0 {
                 Text("\(unread)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -337,9 +309,9 @@ struct FeedListView: View {
         Task { await store.removeFeed(feed, in: context) }
     }
 
-    private func feedValue(_ feed: Feed, unread: Int) -> String {
+    private func feedValue(_ feed: Feed, unread: Int?) -> String {
         var parts: [String] = []
-        parts.append(unread > 0 ? "\(unread) unread" : "no unread")
+        if let unread { parts.append(unread > 0 ? "\(unread) unread" : "no unread") }
         if let error = feed.lastError { parts.append("Error: \(error)") }
         return parts.joined(separator: ", ")
     }

@@ -177,8 +177,14 @@ struct ArticleListView: View {
                 // pushes the reader on iPhone.
                 List(selection: $selectedArticle) {
                     ForEach(articles) { article in
-                        ArticleRow(article: article, actionOrder: actionOrder) {
-                            selectedArticle = article
+                        // Keep this HStack. The row's own shape is dynamic
+                        // (annotatesArticle checks the iOS version), and
+                        // without one fixed container per row the list
+                        // builds every article's row before it can open.
+                        HStack {
+                            ArticleRow(article: article, actionOrder: actionOrder) {
+                                selectedArticle = article
+                            }
                         }
                         .tag(article)
                     }

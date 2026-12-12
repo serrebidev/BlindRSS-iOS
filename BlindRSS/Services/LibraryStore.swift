@@ -1251,3 +1251,39 @@ enum LibraryError: LocalizedError {
         }
     }
 }
+
+/// What the feed list shows about the whole library: unread and favorite
+/// counts, and the categories articles were moved to or labeled with.
+/// Read in its own context off the main thread, because it touches every
+/// article; done while drawing, it kept a large library from opening.
+struct LibrarySummary: Sendable {
+    var unreadByFeed: [PersistentIdentifier: Int] = [:]
+    var unread = 0
+    var favorites = 0
+    var articleCategories: Set<String> = []
+
+    static func load(from container: ModelContainer) async -> LibrarySummary {
+        await Task.detached(priority: .userInitiated) {
+            let context = ModelContext(container)
+            var summary = LibrarySummary()
+            summary.favorites = (try? context.fetchCount(
+                FetchDescriptor<Article>(predicate: #Predicate { $0.isFavorite }))) ?? 0
+            // Only the named columns are fetched, never the article text.
+            var unread = FetchDescriptor<Article>(predicate: #Predicate { !$0.isRead })
+            unread.propertiesToFetch = [\.feed]
+            for article in (try? context.fetch(unread)) ?? [] {
+                summary.unread += 1
+                // Never feed.id: that loads the feed, which traps if a
+                // refresh or the user deleted it during this scan.
+                if let feed = article.feed?.persistentModelID { summary.unreadByFeed[feed, default: 0] += 1 }
+            }
+            var filed = FetchDescriptor<Article>()
+            filed.propertiesToFetch = [\.movedCategory, \.labels]
+            for article in (try? context.fetch(filed)) ?? [] {
+                if let moved = article.movedCategory { summary.articleCategories.insert(moved) }
+                summary.articleCategories.formUnion(article.labels)
+            }
+            return summary
+        }.value
+    }
+}

@@ -165,7 +165,11 @@ enum ArticleSorting {
 
     /// The one sorting function every article list uses.
     static func sorted(_ articles: [Article], preference: ArticleSortPreference) -> [Article] {
-        articles.sorted { compare($0.sortValues, $1.sortValues, preference: preference) < 0 }
+        // Each article's fields are read once, not once per comparison:
+        // every read goes through SwiftData.
+        articles.map { (article: $0, values: $0.sortValues) }
+            .sorted { compare($0.values, $1.values, preference: preference) < 0 }
+            .map(\.article)
     }
 
     static func sorted(_ values: [ArticleSortValues], preference: ArticleSortPreference) -> [ArticleSortValues] {
