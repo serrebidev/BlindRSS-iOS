@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.37
+
+- New setting, off by default: "Show repeated article titles only once, keeping the newest copy" (Settings, Reading). When it is on, the article list collapses rows that share a title — republished stories, the same story carried by two subscriptions, one entry returned under several ids — down to a single row, the newest copy. Titles are compared ignoring case and extra whitespace, articles with no title are never collapsed, and nothing is deleted: the hidden copies are still in the library and come back when the setting is turned off. This is the iOS edition of the desktop Python edition's collapse_duplicate_titles setting (Python PR #159).
+
 ## 0.1.36
 
 BlindRSS opens much faster on a large library.

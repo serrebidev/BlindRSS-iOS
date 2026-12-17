@@ -40,6 +40,7 @@ struct ArticleListView: View {
         ArticleSortPreference(storedField: sortFieldRaw, storedDirection: sortDirectionRaw)
     }
     @AppStorage(ArticleAction.storageKey) private var storedActionOrder = ""
+    @AppStorage(ArticleTitleCollapse.storageKey) private var collapseDuplicateTitles = false
     @AppStorage("appleIntelligence.enabled") private var appleIntelligenceEnabled = true
     @State private var showingBriefing = false
 
@@ -142,6 +143,9 @@ struct ArticleListView: View {
             return article.title.localizedCaseInsensitiveContains(searchText)
                 || article.content.localizedCaseInsensitiveContains(searchText)
                 || article.author.localizedCaseInsensitiveContains(searchText)
+        }
+        if collapseDuplicateTitles {
+            result = ArticleTitleCollapse.collapsed(result)
         }
         // One shared sorting function for every scope this list can
         // show (regular feeds, library views, saved searches,

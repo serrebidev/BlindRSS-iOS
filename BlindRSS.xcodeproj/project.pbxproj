@@ -85,6 +85,7 @@
 		0000000000000000C0FFEE54 /* RSSLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE53 /* RSSLog.swift */; };
 		0000000000000000C0FFEE56 /* RSSLogViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE55 /* RSSLogViews.swift */; };
 		0000000000000000C0FFEE58 /* RSSLogTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE57 /* RSSLogTests.swift */; };
+		0000000000000000C0FFEE71 /* TitleCollapseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE70 /* TitleCollapseTests.swift */; };
 		0000000000000000C0FFEE2A /* BackupViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE29 /* BackupViews.swift */; };
 		0000000000000000C0FFEE2C /* DiscussionViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE2B /* DiscussionViews.swift */; };
 		0000000000000000C0FFEE2E /* HostedPagingViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE2D /* HostedPagingViews.swift */; };
@@ -193,6 +194,7 @@
 		0000000000000000C0FFEE53 /* RSSLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../BlindRSS/Services/RSSLog.swift"; sourceTree = "<group>"; };
 		0000000000000000C0FFEE55 /* RSSLogViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RSSLogViews.swift; sourceTree = "<group>"; };
 		0000000000000000C0FFEE57 /* RSSLogTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RSSLogTests.swift; sourceTree = "<group>"; };
+		0000000000000000C0FFEE70 /* TitleCollapseTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TitleCollapseTests.swift; sourceTree = "<group>"; };
 		0000000000000000C0FFEE29 /* BackupViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupViews.swift; sourceTree = "<group>"; };
 		0000000000000000C0FFEE2B /* DiscussionViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscussionViews.swift; sourceTree = "<group>"; };
 		0000000000000000C0FFEE2D /* HostedPagingViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostedPagingViews.swift; sourceTree = "<group>"; };
@@ -361,6 +363,7 @@
 				A11E0000000000000000BF02 /* ReaderBlockViews.swift */,
 				0000000000000000C0FFEE53 /* RSSLog.swift */,
 				0000000000000000C0FFEE57 /* RSSLogTests.swift */,
+				0000000000000000C0FFEE70 /* TitleCollapseTests.swift */,
 			);
 			path = BlindRSSTests;
 			sourceTree = "<group>";
@@ -583,6 +586,7 @@
 				0000000000000000C0FFEE28 /* YouTubeBackfill.swift in Sources */,
 				0000000000000000C0FFEE54 /* RSSLog.swift in Sources */,
 				0000000000000000C0FFEE58 /* RSSLogTests.swift in Sources */,
+				0000000000000000C0FFEE71 /* TitleCollapseTests.swift in Sources */,
 				0000000000000000C0FFEE30 /* BackupTests.swift in Sources */,
 				0000000000000000C0FFEE32 /* CastTests.swift in Sources */,
 				0000000000000000C0FFEE34 /* YouTubeReaderTests.swift in Sources */,
@@ -631,14 +635,14 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				CURRENT_PROJECT_VERSION = 36;
+				CURRENT_PROJECT_VERSION = 37;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_FILE = BlindRSS/Info.plist;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
-				MARKETING_VERSION = 0.1.36;
+				MARKETING_VERSION = 0.1.37;
 				ENABLE_TESTING = YES;
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -655,14 +659,14 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				CURRENT_PROJECT_VERSION = 36;
+				CURRENT_PROJECT_VERSION = 37;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_FILE = BlindRSS/Info.plist;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
-				MARKETING_VERSION = 0.1.36;
+				MARKETING_VERSION = 0.1.37;
 				ENABLE_TESTING = YES;
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";

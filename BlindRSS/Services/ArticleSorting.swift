@@ -204,3 +204,70 @@ enum ArticleSorting {
         return 0
     }
 }
+
+/// Duplicate-title collapse (desktop Python PR #159 parity): an
+/// opt-in, display-time filter that collapses rows sharing a
+/// normalized title down to the newest copy. Feeds republish, two
+/// subscriptions carry the same story, and some providers return
+/// one entry under several ids, so the same headline can fill
+/// consecutive rows. Each title group keeps exactly one row: the
+/// newest by date, tie-broken by id so the surviving row is the
+/// same on every render. Keeping the newest rather than the first
+/// unread copy is deliberate: a group whose kept row changed as
+/// soon as the user read it would make the article pop back up
+/// later (the reappearing-article behavior desktop issues #35 and
+/// #106 fixed). Nothing is deleted; turn the setting off and every
+/// copy is listed again.
+enum ArticleTitleCollapse {
+    /// UserDefaults key for the opt-in setting (default off), the
+    /// desktop config key of the same name.
+    static let storageKey = "collapseDuplicateTitles"
+
+    /// Normalized title used to group duplicates: case and
+    /// surrounding/repeated whitespace are normalized away,
+    /// because feeds carrying the same story differ in both. A
+    /// title with no usable text keys to "", and "" never groups —
+    /// collapsing every untitled entry into one row would hide
+    /// them all. (Python casefolds; Swift lowercases. The two
+    /// differ only for a handful of characters such as ß.)
+    static func titleKey(_ title: String) -> String {
+        title.split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+            .lowercased()
+    }
+
+    static func collapsed(_ values: [ArticleSortValues]) -> [ArticleSortValues] {
+        let keep = survivingIndices(values)
+        return values.enumerated().filter { keep.contains($0.offset) }.map(\.element)
+    }
+
+    static func collapsed(_ articles: [Article]) -> [Article] {
+        let keep = survivingIndices(articles.map(\.sortValues))
+        return articles.enumerated().filter { keep.contains($0.offset) }.map(\.element)
+    }
+
+    /// Indices that survive: every untitled row, plus the newest
+    /// row of each title group. Survivors keep their input order.
+    private static func survivingIndices(_ values: [ArticleSortValues]) -> Set<Int> {
+        var winners: [String: Int] = [:]
+        var keep: Set<Int> = []
+        for (index, value) in values.enumerated() {
+            let key = titleKey(value.title)
+            if key.isEmpty {
+                keep.insert(index)
+                continue
+            }
+            guard let current = winners[key] else {
+                winners[key] = index
+                continue
+            }
+            let winner = values[current]
+            let newDate = value.date ?? .distantPast
+            let winnerDate = winner.date ?? .distantPast
+            if newDate > winnerDate || (newDate == winnerDate && value.id > winner.id) {
+                winners[key] = index
+            }
+        }
+        return keep.union(winners.values)
+    }
+}
