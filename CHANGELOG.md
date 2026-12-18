@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.38
+
+- New setting, off by default: "Notify about an article title only once, even when several feeds carry the same story or a feed reports it as new again" (Settings, Library, with the other notification settings). When it is on, a title that has already raised a notification is not notified again: the same story carried by two subscriptions, or reported as new a second time, raises one notification, and repeat copies do not add to the new-article count either. Titles are compared ignoring case and extra whitespace, an article with no title is remembered by its id, and the last 2,000 notified titles are remembered on this device. Articles from a hosted account (Miniflux, Inoreader, and the like) still always count toward the count notification, because a hosted sync does not hand the notifier their titles. This is the iOS edition of the desktop Python edition's notify_new_articles_once setting (Python PR #160).
+
 ## 0.1.37
 
 - New setting, off by default: "Show repeated article titles only once, keeping the newest copy" (Settings, Reading). When it is on, the article list collapses rows that share a title — republished stories, the same story carried by two subscriptions, one entry returned under several ids — down to a single row, the newest copy. Titles are compared ignoring case and extra whitespace, articles with no title are never collapsed, and nothing is deleted: the hidden copies are still in the library and come back when the setting is turned off. This is the iOS edition of the desktop Python edition's collapse_duplicate_titles setting (Python PR #159).

@@ -2,6 +2,7 @@
 // This file is part of BlindRSS
 // SPDX-License-Identifier: MIT
 
+import CryptoKit
 import Foundation
 import UserNotifications
 
@@ -35,6 +36,12 @@ enum ArticleNotificationPolicy {
     static let individualKey = "individualArticleNotifications"
     static let capKey = "articleNotificationCap"
     static let summaryKey = "articleNotificationSummary"
+    /// Notify-once (desktop Python PR #160 parity): the opt-in
+    /// `notify_new_articles_once` setting (default off) and the
+    /// persisted history of notified fingerprints, newest last.
+    static let onceKey = "notifyNewArticlesOnce"
+    static let onceHistoryKey = "notifyNewArticlesOnceHistory"
+    static let onceHistoryLimit = 2000
 
     static func eligible(_ candidate: ArticleNotificationCandidate) -> Bool {
         !candidate.articleID.isEmpty
@@ -46,6 +53,132 @@ enum ArticleNotificationPolicy {
 
     static func filterEligible(_ candidates: [ArticleNotificationCandidate]) -> [ArticleNotificationCandidate] {
         candidates.filter(eligible)
+    }
+
+    /// The count-notification basis, matching merge's notifiable
+    /// count: feed not muted, no rule said skip, not tombstoned.
+    /// Read state is not excluded, as in merge.
+    static func countsTowardNotification(_ candidate: ArticleNotificationCandidate) -> Bool {
+        !candidate.articleID.isEmpty
+            && candidate.feedNotificationsEnabled
+            && !candidate.suppressedByRule
+            && !candidate.suppressedByTombstone
+    }
+
+    /// The notify-once fingerprint for one article: the first 16 hex
+    /// characters of sha256("title:" + normalized title), where the
+    /// title is whitespace-collapsed and lowercased exactly as the
+    /// duplicate-title collapse normalizes it. An untitled article
+    /// falls back to sha256("id:" + trimmed id). An article with
+    /// neither a usable title nor an id has no fingerprint and is
+    /// never silenced.
+    static func fingerprint(title: String, id: String) -> String? {
+        let normalized = ArticleTitleCollapse.titleKey(title)
+        if !normalized.isEmpty { return digest("title:" + normalized) }
+        let trimmedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedID.isEmpty { return digest("id:" + trimmedID) }
+        return nil
+    }
+
+    static func fingerprint(for candidate: ArticleNotificationCandidate) -> String? {
+        fingerprint(title: candidate.title, id: candidate.articleID)
+    }
+
+    private static func digest(_ value: String) -> String {
+        String(SHA256.hash(data: Data(value.utf8))
+            .map { String(format: "%02x", $0) }.joined().prefix(16))
+    }
+
+    struct DedupDecision: Equatable, Sendable {
+        var kept: [ArticleNotificationCandidate]
+        var silencedCount: Int
+    }
+
+    /// One refresh batch, deduplicated for notification. With
+    /// notify-once on, a candidate is silenced when its fingerprint
+    /// is in the persisted history or an earlier candidate in this
+    /// batch carried it, so the same story from several feeds, or
+    /// re-reported as new, notifies once. With it off, the
+    /// pre-feature behaviour: deduplication is by article id within
+    /// this batch only, nothing is persisted, and titles are
+    /// ignored. Kept candidates stay in batch order.
+    static func deduplicated(_ candidates: [ArticleNotificationCandidate],
+                             notifyOnce: Bool,
+                             history: [String]) -> DedupDecision {
+        var kept: [ArticleNotificationCandidate] = []
+        var silenced = 0
+        if notifyOnce {
+            var seen = Set(sanitizedHistory(history))
+            for candidate in candidates {
+                guard let fingerprint = fingerprint(for: candidate) else {
+                    kept.append(candidate)
+                    continue
+                }
+                if seen.contains(fingerprint) {
+                    silenced += 1
+                } else {
+                    seen.insert(fingerprint)
+                    kept.append(candidate)
+                }
+            }
+        } else {
+            var seenIDs = Set<String>()
+            for candidate in candidates {
+                let id = candidate.articleID
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if id.isEmpty {
+                    kept.append(candidate)
+                } else if seenIDs.contains(id) {
+                    silenced += 1
+                } else {
+                    seenIDs.insert(id)
+                    kept.append(candidate)
+                }
+            }
+        }
+        return DedupDecision(kept: kept, silencedCount: silenced)
+    }
+
+    /// A history with anything that is not a fingerprint dropped and
+    /// duplicates removed, keeping each fingerprint at its newest
+    /// position. Corrupt stored history is tolerated, never fatal.
+    static func sanitizedHistory(_ history: [String]) -> [String] {
+        var seen = Set<String>()
+        var newestFirst: [String] = []
+        for entry in history.reversed() {
+            let normalized = entry.lowercased()
+            guard isFingerprint(normalized), !seen.contains(normalized) else { continue }
+            seen.insert(normalized)
+            newestFirst.append(normalized)
+        }
+        return newestFirst.reversed()
+    }
+
+    private static func isFingerprint(_ value: String) -> Bool {
+        value.count == 16 && value.allSatisfy { $0.isHexDigit && !$0.isUppercase }
+    }
+
+    static func loadHistory(defaults: UserDefaults = .standard) -> [String] {
+        let raw = defaults.array(forKey: onceHistoryKey) ?? []
+        return sanitizedHistory(raw.compactMap { $0 as? String })
+    }
+
+    /// The history after one notified batch: new fingerprints
+    /// appended sorted, deduplicated against what is already there,
+    /// capped at the limit with the oldest pruned first.
+    static func updatedHistory(_ history: [String], adding fingerprints: [String]) -> [String] {
+        let existing = sanitizedHistory(history)
+        let new = Set(sanitizedHistory(fingerprints))
+            .subtracting(existing).sorted()
+        let combined = existing + new
+        return combined.count > onceHistoryLimit
+            ? Array(combined.suffix(onceHistoryLimit)) : combined
+    }
+
+    static func recordHistory(fingerprints: [String], defaults: UserDefaults = .standard) {
+        guard !fingerprints.isEmpty else { return }
+        defaults.set(updatedHistory(loadHistory(defaults: defaults), adding: fingerprints),
+                     forKey: onceHistoryKey)
     }
 
     /// The burst-cap decision for one refresh (desktop
@@ -138,45 +271,105 @@ enum PendingArticleRouter {
     }
 }
 
-/// Posts the individual notifications for one refresh. LibraryStore
-/// calls this once per refresh with every candidate merge collected;
-/// callers fall back to the pre-#20 count notification when it returns
-/// false (individual notifications off, or nothing eligible).
+/// Posts the notifications for one refresh. LibraryStore calls this
+/// once per refresh with every candidate merge collected and the
+/// count the pre-#20 count notification would have shown
+/// (`fallbackCount`, 0 for a single-feed refresh, which never posts
+/// a count). Individual articles post when opted in; otherwise, or
+/// when no individual article survives, the count posts when its
+/// switch is on. Notify-once applies to both surfaces: silenced
+/// titles raise no individual notification and do not add to the
+/// count, and fingerprints are recorded only for articles a posted
+/// notification actually covered.
 @MainActor
 enum ArticleNotifier {
-    static func individualEnabled(defaults: UserDefaults = .standard) -> Bool {
+    nonisolated static func individualEnabled(defaults: UserDefaults = .standard) -> Bool {
         defaults.bool(forKey: ArticleNotificationPolicy.individualKey)
     }
 
-    @discardableResult
-    static func postIndividualsIfEnabled(
+    nonisolated static func notifyOnceEnabled(defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: ArticleNotificationPolicy.onceKey)
+    }
+
+    static func postNotifications(
         candidates: [ArticleNotificationCandidate],
+        fallbackCount: Int,
         defaults: UserDefaults = .standard
-    ) async -> Bool {
-        guard individualEnabled(defaults: defaults) else { return false }
-        let eligible = ArticleNotificationPolicy.filterEligible(candidates)
-        guard !eligible.isEmpty else { return false }
-        let cap = defaults.integer(forKey: ArticleNotificationPolicy.capKey)
-        // Default the summary switch on when it was never set, matching
-        // the desktop default.
-        let showSummary = defaults.object(forKey: ArticleNotificationPolicy.summaryKey) as? Bool ?? true
-        let decision = ArticleNotificationPolicy.decide(
-            eligible: eligible, cap: cap, showSummary: showSummary)
+    ) async {
+        let notifyOnce = notifyOnceEnabled(defaults: defaults)
+        let history = notifyOnce
+            ? ArticleNotificationPolicy.loadHistory(defaults: defaults) : []
         let center = UNUserNotificationCenter.current()
-        for candidate in decision.toNotify {
-            let request = UNNotificationRequest(
-                identifier: "article-\(candidate.articleID)",
-                content: ArticleNotificationPolicy.content(for: candidate),
-                trigger: nil)
-            try? await center.add(request)
+        if individualEnabled(defaults: defaults) {
+            let eligible = ArticleNotificationPolicy.filterEligible(candidates)
+            let dedup = ArticleNotificationPolicy.deduplicated(
+                eligible, notifyOnce: notifyOnce, history: history)
+            if !dedup.kept.isEmpty {
+                let cap = defaults.integer(forKey: ArticleNotificationPolicy.capKey)
+                // Default the summary switch on when it was never set,
+                // matching the desktop default.
+                let showSummary = defaults.object(
+                    forKey: ArticleNotificationPolicy.summaryKey) as? Bool ?? true
+                let decision = ArticleNotificationPolicy.decide(
+                    eligible: dedup.kept, cap: cap, showSummary: showSummary)
+                var notifiedFingerprints: [String] = []
+                for candidate in decision.toNotify {
+                    let request = UNNotificationRequest(
+                        identifier: "article-\(candidate.articleID)",
+                        content: ArticleNotificationPolicy.content(for: candidate),
+                        trigger: nil)
+                    do {
+                        try await center.add(request)
+                        if notifyOnce,
+                           let fingerprint = ArticleNotificationPolicy.fingerprint(for: candidate) {
+                            notifiedFingerprints.append(fingerprint)
+                        }
+                    } catch {
+                        // Not delivered, so not recorded as notified.
+                    }
+                }
+                if decision.showSummary {
+                    let request = UNNotificationRequest(
+                        identifier: "article-summary-\(UUID().uuidString)",
+                        content: ArticleNotificationPolicy.summaryContent(
+                            overflowCount: decision.overflowCount),
+                        trigger: nil)
+                    try? await center.add(request)
+                }
+                if notifyOnce {
+                    ArticleNotificationPolicy.recordHistory(
+                        fingerprints: notifiedFingerprints, defaults: defaults)
+                }
+                return
+            }
         }
-        if decision.showSummary {
-            let request = UNNotificationRequest(
-                identifier: "article-summary-\(UUID().uuidString)",
-                content: ArticleNotificationPolicy.summaryContent(overflowCount: decision.overflowCount),
-                trigger: nil)
-            try? await center.add(request)
+        guard fallbackCount > 0,
+              defaults.bool(forKey: "notificationsEnabled") else { return }
+        var count = fallbackCount
+        var countedFingerprints: [String] = []
+        if notifyOnce {
+            let basis = candidates.filter(ArticleNotificationPolicy.countsTowardNotification)
+            let dedup = ArticleNotificationPolicy.deduplicated(
+                basis, notifyOnce: true, history: history)
+            count -= dedup.silencedCount
+            countedFingerprints = dedup.kept.compactMap {
+                ArticleNotificationPolicy.fingerprint(for: $0)
+            }
         }
-        return true
+        guard count > 0 else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "BlindRSS"
+        content.body = "\(count) new articles."
+        content.sound = .default
+        do {
+            try await center.add(UNNotificationRequest(
+                identifier: UUID().uuidString, content: content, trigger: nil))
+            if notifyOnce {
+                ArticleNotificationPolicy.recordHistory(
+                    fingerprints: countedFingerprints, defaults: defaults)
+            }
+        } catch {
+            // Not delivered, so nothing is recorded as notified.
+        }
     }
 }

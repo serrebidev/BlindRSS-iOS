@@ -4,7 +4,6 @@
 
 import Foundation
 import SwiftData
-import UserNotifications
 
 /// Feed fetching and library mutations. The iOS counterpart of the desktop
 /// Local provider (providers/local.py): add/remove feeds, refresh with
@@ -439,7 +438,7 @@ final class LibraryStore {
             // Individual notifications (#20): only this normal refresh
             // path notifies, never add-feed, archive recovery, or other
             // backfill merges, which also pass through merge().
-            await ArticleNotifier.postIndividualsIfEnabled(candidates: merged.candidates)
+            await ArticleNotifier.postNotifications(candidates: merged.candidates, fallbackCount: 0)
             await autoDownloadPodcasts(feed: feed)
         } catch {
             recordError(error, for: feed, in: context)
@@ -612,18 +611,12 @@ final class LibraryStore {
             Announcer.announce("\(newTotal) new articles.")
         }
         // One notification call per refresh (#20): individual articles
-        // when opted in, otherwise the count notification above. Hosted
-        // sync articles have no candidates, so a hosted-only refresh
-        // still falls through to the count.
-        let postedIndividuals = await ArticleNotifier.postIndividualsIfEnabled(candidates: notifyCandidates)
-        if !postedIndividuals, notifyTotal > 0, UserDefaults.standard.bool(forKey: "notificationsEnabled") {
-            let content = UNMutableNotificationContent()
-            content.title = "BlindRSS"
-            content.body = "\(notifyTotal) new articles."
-            content.sound = .default
-            try? await UNUserNotificationCenter.current().add(
-                UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
-        }
+        // when opted in, otherwise the count. Hosted sync articles
+        // have no candidates, so a hosted-only refresh still falls
+        // through to the count; with no titles to compare they cannot
+        // be notify-once deduplicated and always count.
+        await ArticleNotifier.postNotifications(candidates: notifyCandidates,
+                                                fallbackCount: notifyTotal)
     }
 
     /// Article retention (desktop Settings: Feeds and Articles). Stored

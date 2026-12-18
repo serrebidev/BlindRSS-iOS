@@ -220,3 +220,158 @@ final class ArticleNotificationTests: XCTestCase {
         XCTAssertNil(PendingArticleRouter.consume(defaults: defaults))
     }
 }
+
+// MARK: - Notify about an article title only once (Python PR #160)
+
+/// Desktop Python PR #160 parity: the opt-in notify-once setting,
+/// its title fingerprints, the persisted history, and the
+/// pre-feature behaviour when it is off.
+final class NotifyOnceTests: XCTestCase {
+    private func candidate(_ id: String, title: String = "Story",
+                           feed: String = "Daily News") -> ArticleNotificationCandidate {
+        ArticleNotificationCandidate(articleID: id, title: title, feedTitle: feed,
+                                     isUnread: true, feedNotificationsEnabled: true,
+                                     suppressedByRule: false, suppressedByTombstone: false)
+    }
+
+    private func keptIDs(_ candidates: [ArticleNotificationCandidate],
+                         notifyOnce: Bool, history: [String] = []) -> [String] {
+        ArticleNotificationPolicy.deduplicated(candidates, notifyOnce: notifyOnce,
+                                               history: history).kept.map(\.articleID)
+    }
+
+    func testSameTitleFromTwoFeedsNotifiesOnce() {
+        let batch = [
+            candidate("feed-a:1", title: "Same Story", feed: "Feed A"),
+            candidate("feed-b:9", title: "Same Story", feed: "Feed B"),
+            candidate("feed-a:2", title: "Other Story", feed: "Feed A"),
+        ]
+        let decision = ArticleNotificationPolicy.deduplicated(
+            batch, notifyOnce: true, history: [])
+        XCTAssertEqual(decision.kept.map(\.articleID), ["feed-a:1", "feed-a:2"])
+        XCTAssertEqual(decision.silencedCount, 1)
+    }
+
+    func testTitleComparisonIgnoresCaseAndWhitespace() {
+        let batch = [
+            candidate("a", title: "  The   Big Story "),
+            candidate("b", title: "the big story"),
+            candidate("c", title: "THE\nBIG\tSTORY"),
+        ]
+        XCTAssertEqual(keptIDs(batch, notifyOnce: true), ["a"])
+        // The fingerprint itself: sha256("title:the big story")[:16].
+        XCTAssertEqual(ArticleNotificationPolicy.fingerprint(title: "  The   Big Story ", id: "a"),
+                       "dd637bb589a7cb5a")
+        XCTAssertEqual(ArticleNotificationPolicy.fingerprint(title: "Same Story", id: "x"),
+                       "0ac9276972d565eb")
+    }
+
+    func testUntitledFallsBackToID() {
+        // sha256("id:feed-1:guid-9")[:16]; the id is trimmed first.
+        XCTAssertEqual(ArticleNotificationPolicy.fingerprint(title: "", id: " feed-1:guid-9 "),
+                       "bdfbd8d803924fd5")
+        XCTAssertEqual(ArticleNotificationPolicy.fingerprint(title: "   ", id: "feed-1:guid-9"),
+                       "bdfbd8d803924fd5")
+        let batch = [
+            candidate("feed-a:1", title: ""),
+            candidate("feed-a:1", title: ""),
+            candidate("feed-b:1", title: ""),
+        ]
+        XCTAssertEqual(keptIDs(batch, notifyOnce: true), ["feed-a:1", "feed-b:1"])
+    }
+
+    func testNeitherTitleNorIDIsNeverSilenced() {
+        XCTAssertNil(ArticleNotificationPolicy.fingerprint(title: "", id: ""))
+        XCTAssertNil(ArticleNotificationPolicy.fingerprint(title: "  ", id: " "))
+        let batch = [candidate("", title: ""), candidate("", title: "")]
+        let decision = ArticleNotificationPolicy.deduplicated(
+            batch, notifyOnce: true, history: [])
+        XCTAssertEqual(decision.kept.count, 2)
+        XCTAssertEqual(decision.silencedCount, 0)
+    }
+
+    func testOffIsIDKeyedAndIgnoresTitlesAndHistory() {
+        let batch = [
+            candidate("feed-a:1", title: "Same Story"),
+            candidate("feed-b:9", title: "Same Story"),
+            candidate("feed-a:1", title: "Different Story"),
+        ]
+        // Same title, different ids: both notify. Same id again in
+        // one batch: deduplicated. A seeded history changes nothing.
+        let history = [ArticleNotificationPolicy.fingerprint(title: "Same Story", id: "x")!]
+        XCTAssertEqual(keptIDs(batch, notifyOnce: false, history: history),
+                       ["feed-a:1", "feed-b:9"])
+    }
+
+    func testSeededHistorySilencesAlreadyNotifiedTitles() {
+        let history = [ArticleNotificationPolicy.fingerprint(title: "Same Story", id: "old")!]
+        let batch = [
+            candidate("feed-a:1", title: "same story"),
+            candidate("feed-a:2", title: "Fresh Story"),
+        ]
+        XCTAssertEqual(keptIDs(batch, notifyOnce: true, history: history), ["feed-a:2"])
+    }
+
+    func testHistoryAppendIsSortedDedupedAndCapped() {
+        let existing = ["0000000000000001", "0000000000000002"]
+        let updated = ArticleNotificationPolicy.updatedHistory(
+            existing, adding: ["ffffffffffffffff", "0000000000000002",
+                               "aaaaaaaaaaaaaaaa", "ffffffffffffffff"])
+        XCTAssertEqual(updated, ["0000000000000001", "0000000000000002",
+                                 "aaaaaaaaaaaaaaaa", "ffffffffffffffff"])
+        // Cap: 2000 kept, oldest pruned first.
+        let full = (0..<2000).map { String(format: "%016x", $0) }
+        let pruned = ArticleNotificationPolicy.updatedHistory(
+            full, adding: ["ffffffffffffffff"])
+        XCTAssertEqual(pruned.count, 2000)
+        XCTAssertEqual(pruned.first, String(format: "%016x", 1))
+        XCTAssertEqual(pruned.last, "ffffffffffffffff")
+        XCTAssertEqual(ArticleNotificationPolicy.onceHistoryLimit, 2000)
+    }
+
+    func testCorruptHistoryIsTolerated() {
+        XCTAssertEqual(ArticleNotificationPolicy.sanitizedHistory(
+            ["garbage", "", "0AC9276972D565EB", "0ac9276972d565eb", "123"]),
+            ["0ac9276972d565eb"])
+        let suite = "NotifyOnceTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        // Not an array at all, then an array of mixed junk.
+        defaults.set("nonsense", forKey: ArticleNotificationPolicy.onceHistoryKey)
+        XCTAssertEqual(ArticleNotificationPolicy.loadHistory(defaults: defaults), [])
+        defaults.set(["0ac9276972d565eb", 42, "junk"],
+                     forKey: ArticleNotificationPolicy.onceHistoryKey)
+        XCTAssertEqual(ArticleNotificationPolicy.loadHistory(defaults: defaults),
+                       ["0ac9276972d565eb"])
+        // Recording over corrupt history still works.
+        ArticleNotificationPolicy.recordHistory(
+            fingerprints: ["aaaaaaaaaaaaaaaa"], defaults: defaults)
+        XCTAssertEqual(ArticleNotificationPolicy.loadHistory(defaults: defaults),
+                       ["0ac9276972d565eb", "aaaaaaaaaaaaaaaa"])
+    }
+
+    func testDefaultOffAndStableKeys() {
+        let suite = "NotifyOnceTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertFalse(ArticleNotifier.notifyOnceEnabled(defaults: defaults))
+        XCTAssertEqual(ArticleNotificationPolicy.onceKey, "notifyNewArticlesOnce")
+        XCTAssertEqual(ArticleNotificationPolicy.onceHistoryKey,
+                       "notifyNewArticlesOnceHistory")
+        XCTAssertEqual(ArticleNotificationPolicy.loadHistory(defaults: defaults), [])
+    }
+
+    func testCountBasisExcludesMutedAndRuleSuppressed() {
+        var muted = candidate("a")
+        muted.feedNotificationsEnabled = false
+        var suppressed = candidate("b")
+        suppressed.suppressedByRule = true
+        var read = candidate("c")
+        read.isUnread = false
+        XCTAssertFalse(ArticleNotificationPolicy.countsTowardNotification(muted))
+        XCTAssertFalse(ArticleNotificationPolicy.countsTowardNotification(suppressed))
+        // Read on arrival still counts, matching merge's count.
+        XCTAssertTrue(ArticleNotificationPolicy.countsTowardNotification(read))
+        XCTAssertFalse(ArticleNotificationPolicy.eligible(read))
+    }
+}

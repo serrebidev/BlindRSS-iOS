@@ -111,6 +111,7 @@ struct SettingsView: View {
     @AppStorage(ArticleNotificationPolicy.individualKey) private var individualArticleNotifications = false
     @AppStorage(ArticleNotificationPolicy.capKey) private var articleNotificationCap = 0
     @AppStorage(ArticleNotificationPolicy.summaryKey) private var articleNotificationSummary = true
+    @AppStorage(ArticleNotificationPolicy.onceKey) private var notifyNewArticlesOnce = false
     @State private var notificationPermissionDenied = false
     @AppStorage("autoDownloadPodcasts") private var autoDownloadPodcasts = false
     @AppStorage("maxDownloads") private var maxDownloads = 32
@@ -216,6 +217,8 @@ struct SettingsView: View {
                         .onChange(of: individualArticleNotifications) { _, enabled in
                             if enabled { Task { await requestNotificationAuthorization() } }
                         }
+                    Toggle("Notify about an article title only once, even when several feeds carry the same story or a feed reports it as new again", isOn: $notifyNewArticlesOnce)
+                        .accessibilityHint("A title that has already raised a notification is not notified again. It applies to individual article notifications and to the new-article count. Titles are compared ignoring case and extra whitespace.")
                     Stepper(value: $articleNotificationCap, in: 0...25) {
                         Text(articleNotificationCap == 0
                              ? "Maximum article notifications per refresh: Unlimited"
