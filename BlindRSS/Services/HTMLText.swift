@@ -89,7 +89,7 @@ enum HTMLText {
     private static let nprAdsWizz =
         "See pcm.adswizz.com for information about our collection and use of personal data for sponsorship and to manage your podcast sponsorship preferences."
     private static let nprPromo =
-        #"^(?:Find more of our programs online\. Listen to 1A sponsor-free by signing up for 1A\+ at\s*plus\.npr\.org/the1a\.|Our weekly (?:longform Planet Money newsletter|Indicator round-up newsletter)|Support public media with NPR\+ and enjoy perks for over \d+ podcasts like this one\. This show['’]s perks include bonus episodes and sponsor-free listening\. Learn more at\s*plus\.npr\.org\.)$"#
+        #"^(?:Find more of our programs online\. Listen to 1A sponsor-free by signing up for 1A\+ at\s*plus\.npr\.org/the1a\.|Our weekly (?:longform Planet Money newsletter|Indicator round-up newsletter)|Support public media (?:with NPR\+|by subscribing to NPR\+) and enjoy perks for over \d+ podcasts like this one\. This show['’]s perks include (?:bonus episodes and )?sponsor-free listening\. Learn more at\s*plus\.npr\.org\.|Interested in more .+\? Email us your question at\s*\S+@npr\.org\.|Listen to .+ on Spotify and Apple Podcasts\.|Connect with The Indicator from Planet Money|The Indicator newsletter\s*[-—–]\s*a weekly roundup of news, ideas and staff picks|Instagram, TikTok and YouTube|Find the Planet Money book|Find the Planet Money game, Sell Me A Sasquatch, and other merch at the NPR Shop!)$"#
 
     static func stripNPRBoilerplate(_ html: String, url: String) -> String {
         guard let host = URL(string: url)?.host?.lowercased(), SiteRules.matches(host, "npr.org") else { return html }
@@ -116,7 +116,8 @@ enum HTMLText {
 
         let source = body as String
         guard ["Find more of our programs", "pcm.adswizz.com", "Our weekly",
-               "Support public media with NPR+", "Follow:", "Merch:"].contains(where: source.contains) else { return source }
+               "Support public media", "Interested in more", "Spotify and Apple Podcasts",
+               "Connect with The Indicator", "Indicator newsletter", "Follow:", "Merch:"].contains(where: source.contains) else { return source }
         let whole = NSRange(location: 0, length: body.length)
         var separators = nprBreak.matches(in: source, range: whole).map(\.range)
         if separators.isEmpty {
@@ -131,7 +132,7 @@ enum HTMLText {
             let visible = decodeEntities(body.substring(with: range)
                 .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression))
             let label = visible.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-                .trimmingCharacters(in: CharacterSet(charactersIn: " -•"))
+                .trimmingCharacters(in: CharacterSet(charactersIn: " -•\u{2013}\u{2014}"))
             if !label.isEmpty { blocks.append((range, label)) }
         }
 
@@ -149,6 +150,20 @@ enum HTMLText {
         for index in drop.sorted(by: >) { body.deleteCharacters(in: blocks[index].range) }
         return (body as String).replacingOccurrences(of: #"(?i)<li\b[^>]*>\s*</li>"#,
                                                        with: "", options: .regularExpression)
+    }
+
+    /// Standalone accessibility skip-link labels (hiddenbrain.org's
+    /// "Skip to content" / "Skip to footer") flattened into body text.
+    /// Whole lines only: the same words inside a sentence stay.
+    static func isSkipLinkLine(_ line: String) -> Bool {
+        let t = line.trimmingCharacters(in: .whitespaces).lowercased()
+        return t == "skip to content" || t == "skip to footer"
+    }
+
+    static func stripSkipLinkLines(_ text: String) -> String {
+        text.split(separator: "\n", omittingEmptySubsequences: false)
+            .filter { !isSkipLinkLine(String($0)) }
+            .joined(separator: "\n")
     }
 
     static func plainText(from html: String?, url: String = "") -> String {
@@ -203,6 +218,7 @@ enum HTMLText {
             // The promo heading and body are whole lines here (issue #60);
             // the body may carry the bullet the list rewrite added.
             if hasPromoPair, isAndroidAuthorityPromo(line.trimmingCharacters(in: CharacterSet(charactersIn: " \t*-\u{2022}"))) { continue }
+            if isSkipLinkLine(line) { continue }
             if line.isEmpty {
                 if !lastBlank { collapsed.append("") }
                 lastBlank = true
@@ -274,7 +290,7 @@ extension HTMLText {
     /// Feed text as reader paragraphs: one block per line of plainText.
     static func blocks(fromPlainText text: String) -> [ReaderBlock] {
         stripAndroidAuthorityPromo(
-            text.split(separator: "\n").map { ReaderBlock(isHeading: false, text: String($0)) })
+            stripSkipLinkLines(text).split(separator: "\n").map { ReaderBlock(isHeading: false, text: String($0)) })
     }
 
     // MARK: Video pages
@@ -419,6 +435,7 @@ extension HTMLText {
     /// action, subscribe nags, and the promo handled in issue #60.
     static func isClutterBlock(_ text: String) -> Bool {
         let t = text.trimmingCharacters(in: .whitespaces).lowercased()
+        if t == "skip to content" || t == "skip to footer" { return true }
         if isAndroidAuthorityPromo(text) { return true }
         for prefix in ["credit:", "photo:", "photograph:", "image:", "read more", "advertisement"] where t.hasPrefix(prefix) { return true }
         for needle in ["subscribe to our newsletter", "sign up for our newsletter", "click here to subscribe"] where t.contains(needle) { return true }

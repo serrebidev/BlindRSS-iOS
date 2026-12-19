@@ -447,4 +447,45 @@ extension FullTextAuditTests {
         }
         XCTAssertEqual(HTMLText.stripNPRBoilerplate(html, url: "https://example.org/story"), html)
     }
+
+    func testNPRShortWaveAndIndicatorFurniture() {
+        let shortWave = """
+        <p>Two scientists take us through science fiction.</p>
+        <p><em>Interested in more science in pop culture? Email us your question at </em><a href="mailto:shortwave@npr.org"><em>shortwave@npr.org</em></a><em>.</em></p>
+        <p><em>Support public media with NPR+ and enjoy perks for over 25 podcasts like this one. This show's perks include sponsor-free listening. Learn more at </em><a href="http://plus.npr.org"><em>plus.npr.org</em></a><em>.</em></p>
+        <p><em>Listen to Short Wave on </em><a href="https://n.pr/3HOQKeK"><em>Spotify</em></a><em> and </em><a href="https://n.pr/3WA9vqh"><em>Apple Podcasts</em></a><em>.</em></p>
+        <p>This episode was produced by Rachel Carlson.</p>
+        """
+        let cleanSW = HTMLText.stripNPRBoilerplate(shortWave, url: "https://www.npr.org/2026/12/18/nx-s1-6080216/dune")
+        XCTAssertTrue(cleanSW.contains("Two scientists") && cleanSW.contains("produced by Rachel Carlson"))
+        for junk in ["Interested in more", "shortwave@npr.org", "Support public media", "Listen to Short Wave", "Spotify"] {
+            XCTAssertFalse(cleanSW.contains(junk), junk)
+        }
+
+        let indicator = """
+        <p>Indicators of the week reporting.<br><br>Fact checking by Leyla Doss<br><br>
+        <strong>Connect with The Indicator from Planet Money</strong> <br>
+        -<a href="https://npr.org/indicatornewsletter">The Indicator newsletter</a> - a weekly roundup of news, ideas and staff picks <br>
+        -<a href="https://www.instagram.com/planetmoney/">Instagram</a>, <a href="https://www.tiktok.com/@planetmoney">TikTok</a> and <a href="https://www.youtube.com/playlist">YouTube</a> <br>
+        -Find the <a href="https://lnk.to/book">Planet Money book</a> <br>
+        -Find the <a href="https://shopnpr.org/game">Planet Money game, Sell Me A Sasquatch</a>, and other merch at the <a href="https://shopnpr.org/search">NPR Shop</a>!<br><br>
+        Support public media by <a href="https://plus.npr.org/planetmoney">subscribing to NPR+</a> and enjoy perks for over 25 podcasts like this one. This show's perks include sponsor-free listening. Learn more at <a href="http://plus.npr.org">plus.npr.org</a>.</p>
+        """
+        let cleanInd = HTMLText.stripNPRBoilerplate(indicator, url: "https://www.npr.org/2026/12/18/nx-s1-6083959/holiday")
+        XCTAssertTrue(cleanInd.contains("Indicators of the week") && cleanInd.contains("Fact checking by Leyla Doss"))
+        for junk in ["Connect with The Indicator", "Indicator newsletter", "Sell Me A Sasquatch", "Support public media", "sponsor-free"] {
+            XCTAssertFalse(cleanInd.contains(junk), junk)
+        }
+    }
+
+    func testHiddenBrainSkipLinkLinesAreDropped() {
+        let text = "Skip to content\nSkip to footer\nThe story of modern American life is a story of stuff.\nHe taped a Skip to content sign to the door."
+        let cleaned = HTMLText.stripSkipLinkLines(text)
+        XCTAssertTrue(cleaned.contains("The story of modern American life"))
+        XCTAssertTrue(cleaned.contains("He taped a Skip to content sign to the door."))
+        XCTAssertFalse(cleaned.components(separatedBy: "\n").contains("Skip to content"))
+        XCTAssertFalse(cleaned.components(separatedBy: "\n").contains("Skip to footer"))
+        XCTAssertTrue(HTMLText.isClutterBlock("Skip to content"))
+        XCTAssertTrue(HTMLText.isClutterBlock("Skip to footer"))
+    }
 }
