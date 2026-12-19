@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.40
+
+- The article list no longer stalls with a large unread backlog (issue #25, reported by kieranlittle667, who profiled it). Sorting used to read every sort field of every article on every redraw, through the database layer: with thousands of unread articles in a large Miniflux library that was tens of thousands of reads on the main thread, most of them for tie-break fields the sort never reached, because a date whose value is unique never needs them. The sort now reads only the field being sorted by, and reads the tie-break fields just for the articles whose primary values actually tie. The list also no longer walks every result a second time to re-check the feed and read-state scope the database query already applied before fetching. The displayed order is unchanged, including the locale-aware title and ID tie-breaks, and search, category, and media filtering work as before.
+
 ## 0.1.39
 
 - Short Wave and The Indicator articles no longer break for their podcast pitches. Short Wave skips its question invite, NPR+ line, and Spotify and Apple Podcasts line in the middle of the article. The Indicator skips its Connect block (newsletter, social accounts, Planet Money book and game merch) and its NPR+ subscription line. Hidden Brain articles no longer open with "Skip to content" and "Skip to footer". Reporting and production credits around those blocks stay.
