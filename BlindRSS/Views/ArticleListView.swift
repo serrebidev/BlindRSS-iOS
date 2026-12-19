@@ -104,14 +104,16 @@ struct ArticleListView: View {
         _allArticles = Query(descriptor)
     }
 
-    /// One filtering pass. Body calls this once per render and shares the
-    /// result with the list, rotors, and toolbar; it used to be a computed
-    /// property evaluated five times per render, each a full filter and sort.
+    /// The query handles regular feed and library scopes. Only visit each
+    /// model here when an active filter needs additional properties.
     private func filteredArticles() -> [Article] {
-        let feedID = feed?.id
+        let articles = allArticles
+        if savedSearch == nil, categoryName == nil, mediaFilter == "all", searchText.isEmpty {
+            return articles
+        }
         // Desktop search scope: titles only, or titles and article text.
         let titlesOnly = UserDefaults.standard.string(forKey: "searchScope") == "titles"
-        var result = allArticles.filter { article in
+        return articles.filter { article in
             if let savedSearch {
                 guard savedSearch.matches(article, titlesOnly: titlesOnly) else { return false }
             } else if let categoryName {
@@ -125,11 +127,6 @@ struct ArticleListView: View {
                 guard (article.feed.map { CategoryPath.contains(categoryName, $0.category) } ?? false)
                         || (article.movedCategory.map { CategoryPath.contains(categoryName, $0) } ?? false)
                         || article.labels.contains(where: { CategoryPath.contains(categoryName, $0) }) else { return false }
-            } else {
-                if let feedID, article.feed?.id != feedID { return false }
-                if !selection.includes(article) { return false }
-                // Category-moved articles leave their feed's list.
-                if article.hiddenFromFeed { return false }
             }
             switch mediaFilter {
             case "with": if !article.hasMedia { return false }
@@ -144,19 +141,13 @@ struct ArticleListView: View {
                 || article.content.localizedCaseInsensitiveContains(searchText)
                 || article.author.localizedCaseInsensitiveContains(searchText)
         }
-        if collapseDuplicateTitles {
-            result = ArticleTitleCollapse.collapsed(result)
-        }
-        // One shared sorting function for every scope this list can
-        // show (regular feeds, library views, saved searches,
-        // categories, smart folders), with a deterministic tie-break
-        // (issue #14). The query pre-sorts newest-first only to fetch
-        // in a sensible order; this decides the displayed order.
-        return ArticleSorting.sorted(result, preference: sortPreference)
     }
 
     var body: some View {
-        let articles = filteredArticles()
+        let filtered = filteredArticles()
+        let articles = ArticleSorting.sorted(
+            collapseDuplicateTitles ? ArticleTitleCollapse.collapsed(filtered) : filtered,
+            preference: sortPreference)
         // Checked once per render, not per row.
         let offersAppleIntelligence = appleIntelligenceEnabled && AppleIntelligence.isCapable
         // Parsed once per render and shared by every row.

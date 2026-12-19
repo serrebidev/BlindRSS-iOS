@@ -125,6 +125,53 @@ final class ReaderPrefsTests: XCTestCase {
         XCTAssertEqual(newer.sortValues.feedTitle, "Daily")
     }
 
+    func testDateSortingMatchesSharedOrderForTiesAndUndatedArticles() {
+        let articles = [
+            Article(id: "same-z", title: "Story 2", url: "", content: "", date: day),
+            Article(id: "same-a", title: "Story 2", url: "", content: "", date: day),
+            Article(id: "same-b", title: "Story 10", url: "", content: "", date: day),
+            Article(id: "older", title: "Earlier", url: "", content: "",
+                    date: Date.distantPast.addingTimeInterval(-1)),
+            Article(id: "undated", title: "Undated", url: "", content: ""),
+            Article(id: "distant-past", title: "A date", url: "", content: "", date: .distantPast),
+            Article(id: "newer", title: "Later", url: "", content: "", date: day + 1),
+        ]
+        for direction in ArticleSortDirection.allCases {
+            let preference = ArticleSortPreference(field: .date, direction: direction)
+            let expected = sortedIDs(articles.map(\.sortValues), preference)
+            XCTAssertEqual(ArticleSorting.sorted(articles, preference: preference).map(\.id), expected)
+        }
+    }
+
+    @MainActor
+    func testDateSortingWithLargeUnreadBacklogAndReadChanges() throws {
+        let container = try ModelContainer(for: Feed.self, Article.self, Chapter.self,
+                                           configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let context = container.mainContext
+        let count = 25_000
+        let newest = count - 1
+        let next = count - 2
+        for index in 0..<count {
+            context.insert(Article(id: "miniflux:\(index)", title: "Article \(index)", url: "", content: "",
+                                   date: day.addingTimeInterval(Double(index))))
+        }
+        try context.save()
+
+        let unread = FetchDescriptor<Article>(predicate: #Predicate { !$0.isRead && !$0.hiddenFromFeed },
+                                              sortBy: [SortDescriptor(\Article.date, order: .reverse)])
+        let articles = try context.fetch(unread)
+        let sorted = ArticleSorting.sorted(articles, preference: .defaultPreference)
+        XCTAssertEqual(sorted.map(\.id), (0..<count).reversed().map { "miniflux:\($0)" })
+        let newestArticle = try XCTUnwrap(sorted.first)
+        newestArticle.isRead = true
+        try context.save()
+
+        let remaining = ArticleSorting.sorted(try context.fetch(unread), preference: .defaultPreference)
+        XCTAssertEqual(remaining.count, count - 1)
+        XCTAssertEqual(remaining.first?.id, "miniflux:\(next)")
+        XCTAssertFalse(remaining.contains { $0.id == "miniflux:\(newest)" })
+    }
+
     // MARK: Feed list summary
 
     @MainActor

@@ -158,18 +158,41 @@ enum ArticleSorting {
         }
         let byDate = compareDates(rhs.date, lhs.date)
         if byDate != 0 { return byDate }
-        let byTitle = compareResult(lhs.title.localizedStandardCompare(rhs.title))
-        if byTitle != 0 { return byTitle }
-        return compareIntsOrder(lhs.id, rhs.id)
+        return compareTitleAndID(lhs.title, lhs.id, rhs.title, rhs.id)
     }
 
     /// The one sorting function every article list uses.
     static func sorted(_ articles: [Article], preference: ArticleSortPreference) -> [Article] {
+        if preference.field == .date {
+            return sortedByDate(articles, direction: preference.direction)
+        }
         // Each article's fields are read once, not once per comparison:
         // every read goes through SwiftData.
-        articles.map { (article: $0, values: $0.sortValues) }
+        return articles.map { (article: $0, values: $0.sortValues) }
             .sorted { compare($0.values, $1.values, preference: preference) < 0 }
             .map(\.article)
+    }
+
+    private static func sortedByDate(_ articles: [Article], direction: ArticleSortDirection) -> [Article] {
+        let dated = articles.map { (article: $0, date: $0.date ?? .distantPast) }
+            .sorted { direction == .ascending ? $0.date < $1.date : $0.date > $1.date }
+        var result = dated.map(\.article)
+        // Most dates are distinct. Only read the SwiftData title and ID
+        // for equal-date runs, where they affect the displayed order.
+        var start = 0
+        while start < dated.count {
+            var end = start + 1
+            while end < dated.count, dated[end].date == dated[start].date {
+                end += 1
+            }
+            if end - start > 1 {
+                let tied = result[start..<end].map { (article: $0, title: $0.title, id: $0.id) }
+                    .sorted { compareTitleAndID($0.title, $0.id, $1.title, $1.id) < 0 }
+                result.replaceSubrange(start..<end, with: tied.lazy.map(\.article))
+            }
+            start = end
+        }
+        return result
     }
 
     static func sorted(_ values: [ArticleSortValues], preference: ArticleSortPreference) -> [ArticleSortValues] {
@@ -198,9 +221,12 @@ enum ArticleSorting {
         return 0
     }
 
-    private static func compareIntsOrder(_ lhs: String, _ rhs: String) -> Int {
-        if lhs < rhs { return -1 }
-        if lhs > rhs { return 1 }
+    private static func compareTitleAndID(_ lhsTitle: String, _ lhsID: String,
+                                          _ rhsTitle: String, _ rhsID: String) -> Int {
+        let byTitle = compareResult(lhsTitle.localizedStandardCompare(rhsTitle))
+        if byTitle != 0 { return byTitle }
+        if lhsID < rhsID { return -1 }
+        if lhsID > rhsID { return 1 }
         return 0
     }
 }

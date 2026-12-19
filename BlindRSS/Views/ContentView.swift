@@ -336,14 +336,4 @@ enum LibrarySelection: String, CaseIterable, Identifiable {
         case .errors: return "exclamationmark.triangle"
         }
     }
-
-    func includes(_ article: Article) -> Bool {
-        switch self {
-        case .all: return true
-        case .unread: return !article.isRead
-        case .read: return article.isRead
-        case .favorites: return article.isFavorite
-        case .errors: return false
-        }
-    }
 }
