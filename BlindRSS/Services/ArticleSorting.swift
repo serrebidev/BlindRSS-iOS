@@ -165,11 +165,79 @@ enum ArticleSorting {
 
     /// The one sorting function every article list uses.
     static func sorted(_ articles: [Article], preference: ArticleSortPreference) -> [Article] {
-        // Each article's fields are read once, not once per comparison:
-        // every read goes through SwiftData.
-        articles.map { (article: $0, values: $0.sortValues) }
-            .sorted { compare($0.values, $1.values, preference: preference) < 0 }
-            .map(\.article)
+        // Every field read goes through SwiftData, so the sort reads
+        // as little as it can (issue #25): the old pass lifted all six
+        // sort fields out of every article up front, and on a large
+        // backlog (a Miniflux library with thousands unread) that was
+        // tens of thousands of property reads on the main thread every
+        // render, most of them for tie-break fields the comparison
+        // never reached — a date sort with unique dates never looks at
+        // a title. Now each article's primary field is read once, and
+        // only a run of articles tied on that field — neighbours after
+        // the primary sort — has its full values read and is ordered by
+        // the shared comparator, which reduces to the tie-breaks there.
+        // The comparator is a total order, so the result is identical.
+        let keyed = articles.map { (article: $0, primary: primaryValue(of: $0, for: preference.field)) }
+        let ordered = keyed.sorted {
+            let primary = comparePrimary($0.primary, $1.primary)
+            return (preference.direction == .ascending ? primary : -primary) < 0
+        }
+        var result: [Article] = []
+        result.reserveCapacity(articles.count)
+        var runStart = 0
+        while runStart < ordered.count {
+            var runEnd = runStart + 1
+            while runEnd < ordered.count,
+                  comparePrimary(ordered[runEnd].primary, ordered[runStart].primary) == 0 {
+                runEnd += 1
+            }
+            if runEnd - runStart == 1 {
+                result.append(ordered[runStart].article)
+            } else {
+                result.append(contentsOf: ordered[runStart..<runEnd].map(\.article)
+                    .map { (article: $0, values: $0.sortValues) }
+                    .sorted { compare($0.values, $1.values, preference: preference) < 0 }
+                    .map(\.article))
+            }
+            runStart = runEnd
+        }
+        return result
+    }
+
+    /// The one field the primary comparison reads, lifted out of the
+    /// model on its own so the rest of the article's fields stay
+    /// unread until a tie actually needs them (issue #25).
+    private enum PrimarySortValue {
+        case date(Date?)
+        case text(String)
+        case read(Bool)
+    }
+
+    private static func primaryValue(of article: Article,
+                                     for field: ArticleSortField) -> PrimarySortValue {
+        switch field {
+        case .date: return .date(article.date)
+        case .title: return .text(article.title)
+        case .feed: return .text(article.feed?.title ?? "")
+        case .author: return .text(article.author)
+        case .status: return .read(article.isRead)
+        }
+    }
+
+    /// The primary half of `compare`, on lifted primary values. The
+    /// two case families never mix within one sort: every value comes
+    /// from the same field.
+    private static func comparePrimary(_ lhs: PrimarySortValue, _ rhs: PrimarySortValue) -> Int {
+        switch (lhs, rhs) {
+        case let (.date(left), .date(right)):
+            return compareDates(left, right)
+        case let (.text(left), .text(right)):
+            return compareResult(left.localizedStandardCompare(right))
+        case let (.read(left), .read(right)):
+            return compareInts(left ? 1 : 0, right ? 1 : 0)
+        default:
+            return 0
+        }
     }
 
     static func sorted(_ values: [ArticleSortValues], preference: ArticleSortPreference) -> [ArticleSortValues] {

@@ -108,13 +108,13 @@ struct ArticleListView: View {
     /// result with the list, rotors, and toolbar; it used to be a computed
     /// property evaluated five times per render, each a full filter and sort.
     private func filteredArticles() -> [Article] {
-        let feedID = feed?.id
         // Desktop search scope: titles only, or titles and article text.
         let titlesOnly = UserDefaults.standard.string(forKey: "searchScope") == "titles"
-        var result = allArticles.filter { article in
-            if let savedSearch {
-                guard savedSearch.matches(article, titlesOnly: titlesOnly) else { return false }
-            } else if let categoryName {
+        var scoped = allArticles
+        if let savedSearch {
+            scoped = allArticles.filter { savedSearch.matches($0, titlesOnly: titlesOnly) }
+        } else if let categoryName {
+            scoped = allArticles.filter { article in
                 // A moved article appears under its new category only;
                 // category membership is the feed's category, a rule or
                 // delete move, or a label, as on the desktop. Membership
@@ -122,15 +122,19 @@ struct ArticleListView: View {
                 // a flat category still matches only itself.
                 if article.hiddenFromFeed,
                    !(article.movedCategory.map { CategoryPath.contains(categoryName, $0) } ?? false) { return false }
-                guard (article.feed.map { CategoryPath.contains(categoryName, $0.category) } ?? false)
+                return (article.feed.map { CategoryPath.contains(categoryName, $0.category) } ?? false)
                         || (article.movedCategory.map { CategoryPath.contains(categoryName, $0) } ?? false)
-                        || article.labels.contains(where: { CategoryPath.contains(categoryName, $0) }) else { return false }
-            } else {
-                if let feedID, article.feed?.id != feedID { return false }
-                if !selection.includes(article) { return false }
-                // Category-moved articles leave their feed's list.
-                if article.hiddenFromFeed { return false }
+                        || article.labels.contains(where: { CategoryPath.contains(categoryName, $0) })
             }
+        }
+        // The plain feed/library scope is not re-checked here: the
+        // fetch descriptor's predicate already applied the feed, the
+        // read-state selection, and the hidden-from-feed rule before
+        // these articles were fetched (see init), and walking every
+        // result to ask again — a feed relationship read per article —
+        // was pure cost on a large backlog (issue #25). What remains is
+        // what the query cannot express: the media filter and search.
+        var result = scoped.filter { article in
             switch mediaFilter {
             case "with": if !article.hasMedia { return false }
             case "without": if article.hasMedia { return false }

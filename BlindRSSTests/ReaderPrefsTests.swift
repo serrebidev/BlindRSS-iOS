@@ -125,6 +125,63 @@ final class ReaderPrefsTests: XCTestCase {
         XCTAssertEqual(newer.sortValues.feedTitle, "Daily")
     }
 
+    // MARK: Sorting: the article path reads lazily (issue #25)
+
+    /// The article sort now reads only the primary field up front and
+    /// lifts full values only for articles tied on it. That staged
+    /// order must be identical to the values sort on the same data,
+    /// for every field and direction, however the ties fall.
+    func testArticleSortingMatchesValuesSortOnTiedData() {
+        let feeds = [Feed(id: "f1", url: "https://x.example/1", title: "Zeta"),
+                     Feed(id: "f2", url: "https://x.example/2", title: "alpha"),
+                     Feed(id: "f3", url: "https://x.example/3", title: "")]
+        // Heavy ties on every field: three dates (one nil), three
+        // titles, two authors, both read states, repeated feeds.
+        var articles: [Article] = []
+        for index in 0..<60 {
+            let date: Date? = index % 5 == 4 ? nil : day + TimeInterval((index % 3) * 100)
+            articles.append(Article(id: "a\(index)",
+                                    title: ["Same", "alpha", "Beta"][index % 3],
+                                    url: "", content: "",
+                                    date: date,
+                                    author: ["Jo", "adams"][index % 2],
+                                    isRead: index % 2 == 0,
+                                    feed: feeds[index % 3]))
+        }
+        let valueCopies = articles.map(\.sortValues)
+        for field in ArticleSortField.allCases {
+            for direction in ArticleSortDirection.allCases {
+                let preference = ArticleSortPreference(field: field, direction: direction)
+                XCTAssertEqual(ArticleSorting.sorted(articles, preference: preference).map(\.id),
+                               ArticleSorting.sorted(valueCopies, preference: preference).map(\.id),
+                               "article sort diverged from values sort for \(field) \(direction)")
+                XCTAssertEqual(ArticleSorting.sorted(Array(articles.reversed()), preference: preference).map(\.id),
+                               ArticleSorting.sorted(valueCopies, preference: preference).map(\.id),
+                               "article sort is input-order dependent for \(field) \(direction)")
+            }
+        }
+    }
+
+    /// The reported shape (issue #25): a large Miniflux unread backlog
+    /// under the default date sort, where almost every date is unique
+    /// and no tie-break field should be needed to order the list.
+    func testArticleSortingScalesToALargeBacklog() {
+        var articles: [Article] = []
+        for index in 0..<3000 {
+            articles.append(Article(id: "miniflux:\(index)", title: "Story \(index)",
+                                    url: "", content: "",
+                                    date: day + TimeInterval(index), isRead: false))
+        }
+        let shuffled = Array(articles.reversed())
+        let sorted = ArticleSorting.sorted(shuffled, preference: .defaultPreference)
+        XCTAssertEqual(sorted.count, 3000)
+        XCTAssertEqual(sorted.first?.id, "miniflux:2999")
+        XCTAssertEqual(sorted.last?.id, "miniflux:0")
+        XCTAssertEqual(sorted.map(\.id),
+                       ArticleSorting.sorted(shuffled.map(\.sortValues),
+                                             preference: .defaultPreference).map(\.id))
+    }
+
     // MARK: Feed list summary
 
     @MainActor
