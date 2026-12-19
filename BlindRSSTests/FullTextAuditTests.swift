@@ -427,3 +427,24 @@ private func collectAccessibilityElements(_ object: NSObject, into nodes: inout 
         }
     }
 }
+
+
+extension FullTextAuditTests {
+    func testNPRPodcastFurniturePreservesReportingAndLinks() {
+        let html = """
+        <p>Reporting before.<br><a href="https://example.org/book">Our book</a><br>
+        <em>- Our weekly longform </em><a href="/newsletter">Planet Money newsletter</a></p>
+        <p><strong>Follow:</strong><br>- Instagram<br>- TikTok<br>- YouTube<br>- Facebook</p>
+        <p>Merch:</p><ul><li>NPR Shop</li></ul>
+        <p>See pcm.adswizz.com for information about our collection and use of personal data for sponsorship and to manage your podcast sponsorship preferences.<br>NPR Privacy Policy</p>
+        <p>Production credits after.</p>
+        """
+        let clean = HTMLText.stripNPRBoilerplate(html, url: "https://www.npr.org/nx-s1-6084341")
+        XCTAssertTrue(clean.contains("https://example.org/book"))
+        XCTAssertTrue(clean.contains("Reporting before.") && clean.contains("Production credits after."))
+        for junk in ["newsletter", "Follow:", "Merch:", "Privacy Policy", "adswizz"] {
+            XCTAssertFalse(clean.contains(junk), junk)
+        }
+        XCTAssertEqual(HTMLText.stripNPRBoilerplate(html, url: "https://example.org/story"), html)
+    }
+}

@@ -164,8 +164,8 @@ struct ArticleVisualSearch: IntentValueQuery {
 extension AppleIntelligence {
     /// The article's own text from the feed, HTML removed.
     @MainActor static func feedText(of article: Article) -> String {
-        let content = HTMLText.plainText(from: article.content)
-        return content.isEmpty ? HTMLText.plainText(from: article.summary) : content
+        let content = HTMLText.plainText(from: article.content, url: article.url)
+        return content.isEmpty ? HTMLText.plainText(from: article.summary, url: article.url) : content
     }
 
     /// The best text for the model: the recovered full article when it

@@ -82,8 +82,78 @@ enum HTMLText {
             .joined(separator: "\n")
     }
 
-    static func plainText(from html: String?) -> String {
-        guard var text = html, !text.isEmpty else { return "" }
+    private static let nprBreak = try! NSRegularExpression(
+        pattern: #"</?(?:p|div|ul|ol|li|br|section|h[1-6])\b[^>]*>"#, options: .caseInsensitive
+    )
+    private static let nprDiv = try! NSRegularExpression(pattern: #"</?div\b[^>]*>"#, options: .caseInsensitive)
+    private static let nprAdsWizz =
+        "See pcm.adswizz.com for information about our collection and use of personal data for sponsorship and to manage your podcast sponsorship preferences."
+    private static let nprPromo =
+        #"^(?:Find more of our programs online\. Listen to 1A sponsor-free by signing up for 1A\+ at\s*plus\.npr\.org/the1a\.|Our weekly (?:longform Planet Money newsletter|Indicator round-up newsletter)|Support public media with NPR\+ and enjoy perks for over \d+ podcasts like this one\. This show['’]s perks include bonus episodes and sponsor-free listening\. Learn more at\s*plus\.npr\.org\.)$"#
+
+    static func stripNPRBoilerplate(_ html: String, url: String) -> String {
+        guard let host = URL(string: url)?.host?.lowercased(), SiteRules.matches(host, "npr.org") else { return html }
+        let body = NSMutableString(string: html)
+        if html.contains("credit-caption") {
+            var captionStart: Int?
+            var depth = 0
+            var captions: [NSRange] = []
+            for tag in nprDiv.matches(in: html, range: NSRange(location: 0, length: body.length)) {
+                let value = body.substring(with: tag.range)
+                if let start = captionStart {
+                    depth += value.hasPrefix("</") ? -1 : 1
+                    if depth == 0 {
+                        captions.append(NSRange(location: start, length: NSMaxRange(tag.range) - start))
+                        captionStart = nil
+                    }
+                } else if value.range(of: #"\bclass\s*=\s*["'][^"']*\bcredit-caption\b"#, options: .regularExpression) != nil {
+                    captionStart = tag.range.location
+                    depth = 1
+                }
+            }
+            for caption in captions.reversed() { body.deleteCharacters(in: caption) }
+        }
+
+        let source = body as String
+        guard ["Find more of our programs", "pcm.adswizz.com", "Our weekly",
+               "Support public media with NPR+", "Follow:", "Merch:"].contains(where: source.contains) else { return source }
+        let whole = NSRange(location: 0, length: body.length)
+        var separators = nprBreak.matches(in: source, range: whole).map(\.range)
+        if separators.isEmpty {
+            let newline = try! NSRegularExpression(pattern: #"\r?\n"#)
+            separators = newline.matches(in: source, range: whole).map(\.range)
+        }
+        var start = 0
+        var blocks: [(range: NSRange, label: String)] = []
+        for separator in separators + [NSRange(location: body.length, length: 0)] {
+            let range = NSRange(location: start, length: separator.location - start)
+            start = NSMaxRange(separator)
+            let visible = decodeEntities(body.substring(with: range)
+                .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression))
+            let label = visible.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                .trimmingCharacters(in: CharacterSet(charactersIn: " -•"))
+            if !label.isEmpty { blocks.append((range, label)) }
+        }
+
+        let labels = blocks.map(\.label)
+        let groups = ["Follow:": ["Instagram", "TikTok", "YouTube", "Facebook"],
+                      "Merch:": ["NPR Shop"], nprAdsWizz: ["NPR Privacy Policy"]]
+        var drop: Set<Int> = []
+        for (index, label) in labels.enumerated() {
+            if let group = groups[label], labels.dropFirst(index + 1).prefix(group.count).elementsEqual(group) {
+                drop.formUnion(index...index + group.count)
+            } else if label == nprAdsWizz || label.range(of: nprPromo, options: .regularExpression) != nil {
+                drop.insert(index)
+            }
+        }
+        for index in drop.sorted(by: >) { body.deleteCharacters(in: blocks[index].range) }
+        return (body as String).replacingOccurrences(of: #"(?i)<li\b[^>]*>\s*</li>"#,
+                                                       with: "", options: .regularExpression)
+    }
+
+    static func plainText(from html: String?, url: String = "") -> String {
+        guard let html, !html.isEmpty else { return "" }
+        var text = stripNPRBoilerplate(html, url: url)
         // The promo line filter below only fires when both halves are on
         // the page (Rust parity): a lone quoted heading is prose.
         let hasPromoPair = text.contains("want to miss the best from") && text.contains("Set us as a")
@@ -283,7 +353,8 @@ extension HTMLText {
     /// then emits the winning container plus its qualifying siblings in
     /// order. Stripping every tag of the whole page, as before, read out
     /// menus, footers, and cookie banners.
-    static func articleBlocks(fromPage html: String, url: String = "") -> [ReaderBlock] {
+    static func articleBlocks(fromPage source: String, url: String = "") -> [ReaderBlock] {
+        let html = stripNPRBoilerplate(source, url: url)
         let host = URL(string: url)?.host?.lowercased() ?? ""
         let rule = FTRRuleStore.rules(for: host)
         let root = DOMNode.parse(html, prune: SiteRules.pruner(host: host, rule: rule))
@@ -320,7 +391,7 @@ extension HTMLText {
         // articleBody) beats either when it is longer: many CMSs serve
         // a script shell or a teaser as the visible page and keep the
         // whole story only in the structured data.
-        if let embedded = jsonLDBlocks(fromPage: html) {
+        if let embedded = jsonLDBlocks(fromPage: source, url: url) {
             // Scored, not longer-wins (issue #61): a clutter-heavy generic
             // extraction must not beat the publisher's own complete copy
             // just by containing more characters.
@@ -409,7 +480,7 @@ extension HTMLText {
     /// fields (core/article_extractor.py _extract_json_ld_text); the
     /// longest candidate wins there too. The DOM parser skips script
     /// contents, so the blocks are found by scanning the raw page.
-    static func jsonLDBlocks(fromPage html: String) -> [ReaderBlock]? {
+    static func jsonLDBlocks(fromPage html: String, url: String = "") -> [ReaderBlock]? {
         var candidates: [String] = []
         // Search the original string case-insensitively: indices from
         // a lowercased copy do not line up in the original when
@@ -431,7 +502,7 @@ extension HTMLText {
         var best: [ReaderBlock] = []
         var bestLength = 0
         for candidate in candidates {
-            let blocks = jsonLDBlocks(fromCandidate: candidate)
+            let blocks = jsonLDBlocks(fromCandidate: stripNPRBoilerplate(candidate, url: url))
             let length = blocks.reduce(0) { $0 + $1.text.count }
             if length > bestLength { best = blocks; bestLength = length }
         }

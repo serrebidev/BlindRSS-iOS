@@ -491,8 +491,8 @@ private struct ArticleRow: View {
                 // exactly as before previews existed.
                 let wantsPreview = showPreviews && preview.isEmpty
                 if wantsPreview || !article.hasMedia {
-                    let content = HTMLText.plainText(from: article.content)
-                    let feedText = content.isEmpty ? HTMLText.plainText(from: article.summary) : content
+                    let content = HTMLText.plainText(from: article.content, url: article.url)
+                    let feedText = content.isEmpty ? HTMLText.plainText(from: article.summary, url: article.url) : content
                     if wantsPreview {
                         preview = ArticlePreviewMemo.shared.preview(for: article.id) {
                             ArticlePreview.text(fullText: nil, feedText: feedText)

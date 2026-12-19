@@ -285,12 +285,12 @@ enum FullTextService {
             if textLength(blocks) >= 200 { return blocks }
         }
         if let markdown = await body(FetchFallbacks.jinaURL(url), accept: "text/plain, text/markdown, */*;q=0.8") {
-            let blocks = HTMLText.blocks(fromPlainText: FetchFallbacks.jinaText(markdown))
+            let blocks = HTMLText.blocks(fromPlainText: HTMLText.stripNPRBoilerplate(FetchFallbacks.jinaText(markdown), url: url))
             if textLength(blocks) >= 200 { return blocks }
         }
         if let stream = await body(FetchFallbacks.smryURL(url), accept: "text/event-stream, application/json;q=0.9, */*;q=0.8"),
            let text = FetchFallbacks.smryText(stream) {
-            return HTMLText.blocks(fromPlainText: text)
+            return HTMLText.blocks(fromPlainText: HTMLText.stripNPRBoilerplate(text, url: url))
         }
         // The lookup goes through body() like every other fallback, so
         // it checks the shared deadline, is timed out by what is left

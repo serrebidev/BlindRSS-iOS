@@ -779,8 +779,8 @@ private final class ReaderTextMemo {
     func prepare(for article: Article) -> ReaderTextMemo {
         guard articleID != article.id else { return self }
         articleID = article.id
-        let plainContent = HTMLText.plainText(from: article.content)
-        feedText = plainContent.isEmpty ? HTMLText.plainText(from: article.summary) : plainContent
+        let plainContent = HTMLText.plainText(from: article.content, url: article.url)
+        feedText = plainContent.isEmpty ? HTMLText.plainText(from: article.summary, url: article.url) : plainContent
         feedBlocks = HTMLText.blocks(fromPlainText: feedText)
         descriptionChapters = YouTubeService.chapters(fromDescription: plainContent)
         return self
