@@ -448,6 +448,40 @@ extension FullTextAuditTests {
         XCTAssertEqual(HTMLText.stripNPRBoilerplate(html, url: "https://example.org/story"), html)
     }
 
+    func testThisAmericanLifeBoilerplate() {
+        // Episode 904's show notes, shaped exactly as the podcast feed ships
+        // them: a subscription pitch as the second paragraph and a
+        // transcripts/privacy sign-off as the last one.
+        let html = """
+        <p>The chaos, or the magic, that can come from a single word.</p>
+        <p><p>Become a <a href="https://thisamericanlife.supercast.com/?&utm_source=rss">This American Life Partner</a> to listen ad-free and receive regular bonus episodes. A subscription also <a href="https://thisamericanlife.supercast.com/gifts/new">makes a great holiday gift!</a></p></p>
+        <p>(00:00:00) Prologue: Guest host Tobin Low talks to producer Valerie Kipnis.</p>
+        <p>(00:06:49) Act One: Sabrina Wu was their grandmother's imperfect translator.</p>
+        <p>Transcripts are available at <a href="https://www.thisamericanlife.org/904/transcript">thisamericanlife.org</a> / This American Life <a href='https://www.thisamericanlife.org/page/privacy-policy'>privacy policy</a>.  / Learn more about <a href='https://podcastchoices.com/adchoices'>sponsor message choices</a>.</p>
+        """
+        let url = "https://www.thisamericanlife.org/904/theres-a-word-for-that"
+        let clean = HTMLText.stripNPRBoilerplate(html, url: url)
+        for junk in ["Become a This American Life Partner", "listen ad-free",
+                     "holiday gift", "Transcripts are available", "privacy policy",
+                     "sponsor message choices"] {
+            XCTAssertFalse(clean.contains(junk), junk)
+        }
+        XCTAssertTrue(clean.contains("The chaos, or the magic"))
+        XCTAssertTrue(clean.contains("Prologue: Guest host Tobin Low"))
+        XCTAssertTrue(clean.contains("Act One: Sabrina Wu"))
+        // The pitch without its seasonal tail goes too.
+        let noTail = """
+        <p>Episode intro.</p>
+        <p>Become a <a href="https://thisamericanlife.supercast.com/">This American Life Partner</a> to listen ad-free and receive regular bonus episodes.</p>
+        <p>Act One: reporting.</p>
+        """
+        let cleanNoTail = HTMLText.stripNPRBoilerplate(noTail, url: url)
+        XCTAssertFalse(cleanNoTail.contains("This American Life Partner"))
+        XCTAssertTrue(cleanNoTail.contains("Act One: reporting."))
+        // Other hosts keep the same words: they can be real prose elsewhere.
+        XCTAssertEqual(HTMLText.stripNPRBoilerplate(html, url: "https://example.org/story"), html)
+    }
+
     func testNPRShortWaveAndIndicatorFurniture() {
         let shortWave = """
         <p>Two scientists take us through science fiction.</p>

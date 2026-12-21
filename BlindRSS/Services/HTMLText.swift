@@ -91,8 +91,53 @@ enum HTMLText {
     private static let nprPromo =
         #"^(?:Find more of our programs online\. Listen to 1A sponsor-free by signing up for 1A\+ at\s*plus\.npr\.org/the1a\.|Our weekly (?:longform Planet Money newsletter|Indicator round-up newsletter)|Support public media (?:with NPR\+|by subscribing to NPR\+) and enjoy perks for over \d+ podcasts like this one\. This show['’]s perks include (?:bonus episodes and )?sponsor-free listening\. Learn more at\s*plus\.npr\.org\.|Interested in more .+\? Email us your question at\s*\S+@npr\.org\.|Listen to .+ on Spotify and Apple Podcasts\.|Connect with The Indicator from Planet Money|The Indicator newsletter\s*[-—–]\s*a weekly roundup of news, ideas and staff picks|Instagram, TikTok and YouTube|Find the Planet Money book|Find the Planet Money game, Sell Me A Sasquatch, and other merch at the NPR Shop!)$"#
 
+    /// This American Life's podcast feed wraps every episode's show notes in
+    /// two pieces of furniture: a subscription pitch as the second paragraph
+    /// ("Become a This American Life Partner to listen ad-free and receive
+    /// regular bonus episodes." plus a seasonal tail - a holiday-gift sentence
+    /// in December) and a sign-off line ("Transcripts are available at
+    /// thisamericanlife.org / This American Life privacy policy. / Learn more
+    /// about sponsor message choices."). Match the stable openings and drop
+    /// the whole block each time; the wording after the opening changes.
+    private static let talPromo =
+        #"^(?:Become a This American Life Partner to listen ad-free.*|Transcripts are available at thisamericanlife\.org.*)$"#
+
+    static func stripThisAmericanLifeBoilerplate(_ html: String) -> String {
+        guard html.contains("This American Life Partner") || html.contains("Transcripts are available at") else { return html }
+        let body = NSMutableString(string: html)
+        let source = body as String
+        let whole = NSRange(location: 0, length: body.length)
+        var separators = nprBreak.matches(in: source, range: whole).map(\.range)
+        if separators.isEmpty {
+            let newline = try! NSRegularExpression(pattern: #"\r?\n"#)
+            separators = newline.matches(in: source, range: whole).map(\.range)
+        }
+        var start = 0
+        var blocks: [(range: NSRange, label: String)] = []
+        for separator in separators + [NSRange(location: body.length, length: 0)] {
+            let range = NSRange(location: start, length: separator.location - start)
+            start = NSMaxRange(separator)
+            let visible = decodeEntities(body.substring(with: range)
+                .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression))
+            let label = visible.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                .trimmingCharacters(in: CharacterSet(charactersIn: " -\u{2022}\u{2013}\u{2014}"))
+            if !label.isEmpty { blocks.append((range, label)) }
+        }
+        var drop: Set<Int> = []
+        for (index, block) in blocks.enumerated() {
+            if block.label.range(of: talPromo, options: .regularExpression) != nil {
+                drop.insert(index)
+            }
+        }
+        for index in drop.sorted(by: >) { body.deleteCharacters(in: blocks[index].range) }
+        return (body as String).replacingOccurrences(of: #"(?i)<li\b[^>]*>\s*</li>"#,
+                                                       with: "", options: .regularExpression)
+    }
+
     static func stripNPRBoilerplate(_ html: String, url: String) -> String {
-        guard let host = URL(string: url)?.host?.lowercased(), SiteRules.matches(host, "npr.org") else { return html }
+        guard let host = URL(string: url)?.host?.lowercased() else { return html }
+        if SiteRules.matches(host, "thisamericanlife.org") { return stripThisAmericanLifeBoilerplate(html) }
+        guard SiteRules.matches(host, "npr.org") else { return html }
         let body = NSMutableString(string: html)
         if html.contains("credit-caption") {
             var captionStart: Int?
