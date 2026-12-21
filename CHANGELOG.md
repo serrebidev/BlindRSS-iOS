@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.41
+
+- This American Life episodes no longer open with the show's subscription pitch and no longer end with its transcripts and privacy sign-off. The pitch ("Become a This American Life Partner to listen ad-free and receive regular bonus episodes.", plus its seasonal extra sentence) and the sign-off ("Transcripts are available at thisamericanlife.org / This American Life privacy policy. / Learn more about sponsor message choices.") are stripped from the episode show notes; the episode description and the act summaries around them stay.
+
 ## 0.1.40
 
 - The article list no longer stalls with a large unread backlog (issue #25, reported by kieranlittle667, who profiled it). Sorting used to read every sort field of every article on every redraw, through the database layer: with thousands of unread articles in a large Miniflux library that was tens of thousands of reads on the main thread, most of them for tie-break fields the sort never reached, because a date whose value is unique never needs them. The sort now reads only the field being sorted by, and reads the tie-break fields just for the articles whose primary values actually tie. The list also no longer walks every result a second time to re-check the feed and read-state scope the database query already applied before fetching. The displayed order is unchanged, including the locale-aware title and ID tie-breaks, and search, category, and media filtering work as before.
