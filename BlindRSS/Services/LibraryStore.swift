@@ -93,7 +93,7 @@ final class LibraryStore {
             }
             return feed
         }
-        let parsed = try await fetchFeed(at: url)
+        let parsed = await skyResolved(try await fetchFeed(at: url))
         if let existing = try context.fetch(lookup).first {
             return try await reuseSubscription(existing, category: selected, quiet: quiet, in: context)
         }
@@ -414,6 +414,40 @@ final class LibraryStore {
         try context.save()
     }
 
+
+    /// Sky News podcast items carry an image enclosure even when the
+    /// item is a podcast episode; the episode audio lives in the
+    /// Podfollow series feed the summary links (or, failing that, the
+    /// article page, for podcast-shaped items, capped per batch).
+    /// Resolve those enclosures before merging, and drop an
+    /// image-only enclosure that does not resolve, so no broken Play
+    /// or Download action is offered for it (desktop/Android parity).
+    private func skyResolved(_ parsed: ParsedFeed) async -> ParsedFeed {
+        guard parsed.entries.contains(where: SkyPodcast.isCandidate) else { return parsed }
+        let fallback = Set(SkyPodcast.articleFallbackIndexes(parsed.entries))
+        let resolver = SkyResolver(fetch: SkyPodcast.liveFetch)
+        var entries = parsed.entries
+        for idx in entries.indices where SkyPodcast.isCandidate(entries[idx]) {
+            let entry = entries[idx]
+            let hint = entry.contentHTML + "\n" + (entry.summaryHTML ?? "")
+            let resolved: (url: String, type: String)?
+            if SkyPodcast.podfollowURL(hint) != nil {
+                resolved = await resolver.resolve(articleURL: entry.link, title: entry.title, htmlHint: hint)
+            } else if fallback.contains(idx) {
+                resolved = await resolver.resolve(articleURL: entry.link, title: entry.title)
+            } else {
+                resolved = nil
+            }
+            let desired = SkyPodcast.desiredMedia(mediaURL: entry.mediaURL, mediaType: entry.mediaType,
+                                                  resolved: resolved)
+            entries[idx].mediaURL = desired.url
+            entries[idx].mediaType = desired.type
+        }
+        var parsed = parsed
+        parsed.entries = entries
+        return parsed
+    }
+
     func refresh(feed: Feed, in context: ModelContext) async {
         // The persisted YouTube recommendations feed (#4) has no
         // RSS to fetch: its refresh is the account browse, and a
@@ -432,7 +466,7 @@ final class LibraryStore {
             return
         }
         do {
-            let parsed = try await fetchFeed(at: url)
+            let parsed = await skyResolved(try await fetchFeed(at: url))
             let merged = apply(parsed: parsed, to: feed, in: context)
             try? context.save()
             // Individual notifications (#20): only this normal refresh

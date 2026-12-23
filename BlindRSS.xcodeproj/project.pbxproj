@@ -46,7 +46,9 @@
 		FF21B22DA55F1450F54ECC4E /* TranslationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13500C7B2EC311E125059E05 /* TranslationService.swift */; };
 		E2C1034E21FFA80E88C6E176 /* TranslationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA9C6AFF837FB6030D9A4318 /* TranslationService.swift */; };
 		5E578A919047CB4175ABC103 /* ForumService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A148B4A539BE7156E3B04788 /* ForumService.swift */; };
+		C0DE51000000000000000002 /* SkyPodcast.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0DE51000000000000000001 /* SkyPodcast.swift */; };
 		BAF134D0008490E8540AD2F2 /* ForumService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 87B88320343F85C9C62C90EB /* ForumService.swift */; };
+		C0DE51000000000000000004 /* SkyPodcast.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0DE51000000000000000003 /* SkyPodcast.swift */; };
 		C8022F3910B36E53555B2554 /* AwesomeRSS.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23D327DED6E1D66ED0E8776F /* AwesomeRSS.swift */; };
 		BEFE4A1C4086CA6CADF30F29 /* AwesomeRSS.swift in Sources */ = {isa = PBXBuildFile; fileRef = 727FFE605F9C180662BE701D /* AwesomeRSS.swift */; };
 		B35B06A21C0A0176D88CEE5A /* YouTubeStreams.swift in Sources */ = {isa = PBXBuildFile; fileRef = F618A3E776E9C50568DE60D9 /* YouTubeStreams.swift */; };
@@ -94,6 +96,7 @@
 		0000000000000000C0FFEE34 /* YouTubeReaderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE33 /* YouTubeReaderTests.swift */; };
 		0000000000000000C0FFEE36 /* ReaderPrefsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE35 /* ReaderPrefsTests.swift */; };
 		0000000000000000C0FFEE38 /* DiscussionsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE37 /* DiscussionsTests.swift */; };
+		C0DE51000000000000000006 /* SkyPodcastTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0DE51000000000000000005 /* SkyPodcastTests.swift */; };
 		0000000000000000C0FFEE3A /* PodcastSliceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE39 /* PodcastSliceTests.swift */; };
 		0000000000000000C0FFEE3C /* DiscoverNotifyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE3B /* DiscoverNotifyTests.swift */; };
 		0000000000000000C0FFEE3E /* YouTubeLibraryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000000000000000C0FFEE3D /* YouTubeLibraryTests.swift */; };
@@ -155,7 +158,9 @@
 		13500C7B2EC311E125059E05 /* TranslationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranslationService.swift; sourceTree = "<group>"; };
 		FA9C6AFF837FB6030D9A4318 /* TranslationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../BlindRSS/Services/TranslationService.swift"; sourceTree = "<group>"; };
 		A148B4A539BE7156E3B04788 /* ForumService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ForumService.swift; sourceTree = "<group>"; };
+		C0DE51000000000000000001 /* SkyPodcast.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SkyPodcast.swift; sourceTree = "<group>"; };
 		87B88320343F85C9C62C90EB /* ForumService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../BlindRSS/Services/ForumService.swift"; sourceTree = "<group>"; };
+		C0DE51000000000000000003 /* SkyPodcast.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../BlindRSS/Services/SkyPodcast.swift"; sourceTree = "<group>"; };
 		23D327DED6E1D66ED0E8776F /* AwesomeRSS.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AwesomeRSS.swift; sourceTree = "<group>"; };
 		727FFE605F9C180662BE701D /* AwesomeRSS.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../BlindRSS/Services/AwesomeRSS.swift"; sourceTree = "<group>"; };
 		F618A3E776E9C50568DE60D9 /* YouTubeStreams.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouTubeStreams.swift; sourceTree = "<group>"; };
@@ -203,6 +208,7 @@
 		0000000000000000C0FFEE33 /* YouTubeReaderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouTubeReaderTests.swift; sourceTree = "<group>"; };
 		0000000000000000C0FFEE35 /* ReaderPrefsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderPrefsTests.swift; sourceTree = "<group>"; };
 		0000000000000000C0FFEE37 /* DiscussionsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscussionsTests.swift; sourceTree = "<group>"; };
+		C0DE51000000000000000005 /* SkyPodcastTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SkyPodcastTests.swift; sourceTree = "<group>"; };
 		0000000000000000C0FFEE39 /* PodcastSliceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PodcastSliceTests.swift; sourceTree = "<group>"; };
 		0000000000000000C0FFEE3B /* DiscoverNotifyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscoverNotifyTests.swift; sourceTree = "<group>"; };
 		0000000000000000C0FFEE3D /* YouTubeLibraryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = YouTubeLibraryTests.swift; sourceTree = "<group>"; };
@@ -277,6 +283,7 @@
 				D50254295DD1CCEAD1F74777 /* SponsorBlock.swift */,
 				13500C7B2EC311E125059E05 /* TranslationService.swift */,
 				A148B4A539BE7156E3B04788 /* ForumService.swift */,
+				C0DE51000000000000000001 /* SkyPodcast.swift */,
 				23D327DED6E1D66ED0E8776F /* AwesomeRSS.swift */,
 				F618A3E776E9C50568DE60D9 /* YouTubeStreams.swift */,
 				2BD38032DA3EDD14A20B112D /* CastService.swift */,
@@ -338,6 +345,7 @@
 				27CE2C027BC5E9FF98481297 /* SponsorBlock.swift */,
 				FA9C6AFF837FB6030D9A4318 /* TranslationService.swift */,
 				87B88320343F85C9C62C90EB /* ForumService.swift */,
+				C0DE51000000000000000003 /* SkyPodcast.swift */,
 				727FFE605F9C180662BE701D /* AwesomeRSS.swift */,
 				ABF93ABED069888B4116F36A /* YouTubeAuth.swift */,
 				A11E0000000000000000AF02 /* AppleIntelligence.swift */,
@@ -356,6 +364,7 @@
 				0000000000000000C0FFEE33 /* YouTubeReaderTests.swift */,
 				0000000000000000C0FFEE35 /* ReaderPrefsTests.swift */,
 				0000000000000000C0FFEE37 /* DiscussionsTests.swift */,
+				C0DE51000000000000000005 /* SkyPodcastTests.swift */,
 				0000000000000000C0FFEE39 /* PodcastSliceTests.swift */,
 				0000000000000000C0FFEE3B /* DiscoverNotifyTests.swift */,
 				0000000000000000C0FFEE3D /* YouTubeLibraryTests.swift */,
@@ -524,6 +533,7 @@
 				2238A4DE92FBF4EED1DF6FED /* SponsorBlock.swift in Sources */,
 				FF21B22DA55F1450F54ECC4E /* TranslationService.swift in Sources */,
 				5E578A919047CB4175ABC103 /* ForumService.swift in Sources */,
+				C0DE51000000000000000002 /* SkyPodcast.swift in Sources */,
 				C8022F3910B36E53555B2554 /* AwesomeRSS.swift in Sources */,
 				B35B06A21C0A0176D88CEE5A /* YouTubeStreams.swift in Sources */,
 				584140D6E684CD1D82A63B79 /* CastService.swift in Sources */,
@@ -571,6 +581,7 @@
 				439497F4B06B9DF54BBAA792 /* SponsorBlock.swift in Sources */,
 				E2C1034E21FFA80E88C6E176 /* TranslationService.swift in Sources */,
 				BAF134D0008490E8540AD2F2 /* ForumService.swift in Sources */,
+				C0DE51000000000000000004 /* SkyPodcast.swift in Sources */,
 				BEFE4A1C4086CA6CADF30F29 /* AwesomeRSS.swift in Sources */,
 				B4C1E168F762A2EBA8D4E634 /* YouTubeAuth.swift in Sources */,
 				A11E0000000000000000AA02 /* AppleIntelligence.swift in Sources */,
@@ -592,6 +603,7 @@
 				0000000000000000C0FFEE34 /* YouTubeReaderTests.swift in Sources */,
 				0000000000000000C0FFEE36 /* ReaderPrefsTests.swift in Sources */,
 				0000000000000000C0FFEE38 /* DiscussionsTests.swift in Sources */,
+				C0DE51000000000000000006 /* SkyPodcastTests.swift in Sources */,
 				0000000000000000C0FFEE3A /* PodcastSliceTests.swift in Sources */,
 				0000000000000000C0FFEE3C /* DiscoverNotifyTests.swift in Sources */,
 				0000000000000000C0FFEE3E /* YouTubeLibraryTests.swift in Sources */,

@@ -362,4 +362,149 @@ final class DiscussionsTests: XCTestCase {
         XCTAssertFalse(ForumService.readerBlocks(for: thread).contains { $0.text == ForumService.truncatedNote })
         XCTAssertFalse(ForumService.lines(for: thread).contains(ForumService.truncatedNote))
     }
+
+    // MARK: Truncation when expansion fails (December sync backlog)
+
+    func testLemmyLaterPageParseFailureTruncates() async {
+        let fetch: (URL) async -> Data? = { url in
+            let string = url.absoluteString
+            if string.contains("/post?") {
+                return Data(#"{"post_view":{"post":{"id":9,"name":"T","body":"B"},"creator":{"name":"op"}}}"#.utf8)
+            }
+            guard string.contains("/comment/list") else { return nil }
+            if string.contains("page=2") {
+                // A later page that is not a comment list at all.
+                return Data(#"{"error":"rate_limited"}"#.utf8)
+            }
+            var items: [String] = []
+            for index in 1...50 {
+                items.append("{\"comment\":{\"id\":\(index),\"content\":\"c\(index)\",\"path\":\"0.\(index)\"},\"creator\":{\"name\":\"u\"}}")
+            }
+            return Data("{\"comments\":[\(items.joined(separator: ","))]}".utf8)
+        }
+        let thread = await ForumService.lemmyThread(base: "https://lemmy.example", postID: "9", fetch: fetch)
+        XCTAssertEqual(thread?.comments.count, 50)
+        XCTAssertEqual(thread?.truncated, true)
+    }
+
+    func testLemmyLaterPageValidEmptyEndsCleanly() async {
+        let fetch: (URL) async -> Data? = { url in
+            let string = url.absoluteString
+            if string.contains("/post?") {
+                return Data(#"{"post_view":{"post":{"id":9,"name":"T","body":"B"},"creator":{"name":"op"}}}"#.utf8)
+            }
+            guard string.contains("/comment/list") else { return nil }
+            if string.contains("page=2") {
+                return Data(#"{"comments":[]}"#.utf8)
+            }
+            var items: [String] = []
+            for index in 1...50 {
+                items.append("{\"comment\":{\"id\":\(index),\"content\":\"c\(index)\",\"path\":\"0.\(index)\"},\"creator\":{\"name\":\"u\"}}")
+            }
+            return Data("{\"comments\":[\(items.joined(separator: ","))]}".utf8)
+        }
+        let thread = await ForumService.lemmyThread(base: "https://lemmy.example", postID: "9", fetch: fetch)
+        XCTAssertEqual(thread?.comments.count, 50)
+        XCTAssertEqual(thread?.truncated, false)
+    }
+
+    func testDiscourseFailedFinalBatchTruncates() async {
+        let first = #"{"title":"T","post_stream":{"stream":[1,2,3],"posts":[{"id":1,"post_number":1,"username":"op","cooked":"<p>opening</p>"}]}}"#
+        let fetch: (URL) async -> Data? = { url in
+            if url.absoluteString.contains("/posts.json") { return nil }
+            return Data(first.utf8)
+        }
+        let thread = await ForumService.discourseThread(origin: "https://forum.example", topicID: 5, fetch: fetch)
+        XCTAssertNotNil(thread)
+        XCTAssertEqual(thread?.truncated, true)
+    }
+
+    func testDiscourseShortBatchTruncates() async {
+        let first = #"{"title":"T","post_stream":{"stream":[1,2,3],"posts":[{"id":1,"post_number":1,"username":"op","cooked":"<p>opening</p>"}]}}"#
+        let batch = #"{"post_stream":{"posts":[{"id":2,"post_number":2,"username":"amy","cooked":"<p>second</p>"}]}}"#
+        let fetch: (URL) async -> Data? = { url in
+            if url.absoluteString.contains("/posts.json") { return Data(batch.utf8) }
+            return Data(first.utf8)
+        }
+        let thread = await ForumService.discourseThread(origin: "https://forum.example", topicID: 5, fetch: fetch)
+        XCTAssertNotNil(thread)
+        XCTAssertEqual(thread?.truncated, true)
+    }
+
+    func testDiscourseCompleteBatchDoesNotTruncate() async {
+        let first = #"{"title":"T","post_stream":{"stream":[1,2,3],"posts":[{"id":1,"post_number":1,"username":"op","cooked":"<p>opening</p>"}]}}"#
+        let batch = #"{"post_stream":{"posts":[{"id":2,"post_number":2,"username":"amy","cooked":"<p>second</p>"},{"id":3,"post_number":3,"username":"bob","cooked":"<p>third</p>"}]}}"#
+        let fetch: (URL) async -> Data? = { url in
+            if url.absoluteString.contains("/posts.json") { return Data(batch.utf8) }
+            return Data(first.utf8)
+        }
+        let thread = await ForumService.discourseThread(origin: "https://forum.example", topicID: 5, fetch: fetch)
+        XCTAssertNotNil(thread)
+        XCTAssertEqual(thread?.truncated, false)
+    }
+
+    func testRedditFailedMoreChildrenTruncates() async {
+        let comment = redditComment(id: "kid", author: "amy", parent: "t3_post1", body: "readable")
+        let more = "{\"kind\":\"more\",\"data\":{\"id\":\"m1\",\"parent_id\":\"t3_post1\",\"children\":[\"later1\"]}}"
+        let json = """
+        [{"data":{"children":[{"kind":"t3","data":{"id":"post1","name":"t3_post1","title":"T","author":"op","selftext":""}}]}},\
+        {"data":{"children":[\(comment),\(more)]}}]
+        """
+        let fetch: (URL) async -> Data? = { url in
+            url.absoluteString.contains("morechildren") ? nil : Data(json.utf8)
+        }
+        let thread = await ForumService.redditThread(subreddit: "podcasts", postID: "post1", fetch: fetch)
+        XCTAssertNotNil(thread)
+        XCTAssertEqual(thread?.truncated, true)
+    }
+
+    func testGroupsIOLaterPageFailureTruncates() async {
+        let page1 = """
+        <html><body><h1>Weekly show notes</h1>
+        <div class="expanded-message"><a class="hidden-xs" href="/g/podcasts/message/111">#1</a>
+          <span class="user-chip-name">Amy A</span>
+          <div class="user-content"><p>first message</p></div>
+        </div>
+        <a href="/g/podcasts/topic/999?page=2">Next Page</a>
+        </body></html>
+        """
+        let counter = Counter()
+        let fetchText: (URL) async -> (String, URL)? = { url in
+            counter.value += 1
+            return counter.value == 1 ? (page1, url) : nil
+        }
+        let thread = await ForumService.groupsIOThread(host: "groups.io", group: "podcasts",
+                                                       topicID: 999, messageID: nil, fetchText: fetchText)
+        XCTAssertEqual(thread?.comments.count, 1)
+        XCTAssertEqual(thread?.truncated, true)
+    }
+
+    func testGroupsIOCompleteSecondPageDoesNotTruncate() async {
+        let page1 = """
+        <html><body><h1>Weekly show notes</h1>
+        <div class="expanded-message"><a class="hidden-xs" href="/g/podcasts/message/111">#1</a>
+          <span class="user-chip-name">Amy A</span>
+          <div class="user-content"><p>first message</p></div>
+        </div>
+        <a href="/g/podcasts/topic/999?page=2">Next Page</a>
+        </body></html>
+        """
+        let page2 = """
+        <html><body><h1>Weekly show notes</h1>
+        <div class="expanded-message"><a class="hidden-xs" href="/g/podcasts/message/222">#2</a>
+          <span class="user-chip-name">Bob B</span>
+          <div class="user-content"><p>second message</p></div>
+        </div>
+        </body></html>
+        """
+        let counter = Counter()
+        let fetchText: (URL) async -> (String, URL)? = { url in
+            counter.value += 1
+            return counter.value == 1 ? (page1, url) : (page2, url)
+        }
+        let thread = await ForumService.groupsIOThread(host: "groups.io", group: "podcasts",
+                                                       topicID: 999, messageID: nil, fetchText: fetchText)
+        XCTAssertEqual(thread?.comments.count, 2)
+        XCTAssertEqual(thread?.truncated, false)
+    }
 }

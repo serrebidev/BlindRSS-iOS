@@ -491,6 +491,14 @@ enum ForumService {
             let pageComments = parseComments(pageData)
             if pageComments.isEmpty, page == 1,
                jsonObject(pageData)?["comments"] == nil { return nil }
+            if pageComments.isEmpty, page > 1,
+               jsonObject(pageData)?["comments"] == nil {
+                // A later page that no longer parses as a comment list
+                // is a failed page, not the end of the thread: what is
+                // already fetched is partial (desktop/Android parity).
+                truncated = true
+                break
+            }
             let result = mergeLemmyPage(comments, pageComments)
             comments = result.merged
             if comments.count >= maxComments { truncated = true; break }
@@ -701,6 +709,11 @@ enum ForumService {
 
         var requests = 0
         var requested: Set<String> = []
+        // A morechildren batch or continuation that fails to load loses
+        // comments the initial parse already counted as pending; the
+        // pending queues no longer show them once attempted, so the
+        // failure is recorded here and folded into truncated below.
+        var expansionFailed = false
         while (!collector.pendingIDs.isEmpty || !collector.pendingContinue.isEmpty),
               requests < maxRedditMoreRequests,
               collector.comments.count < maxComments {
@@ -709,7 +722,7 @@ enum ForumService {
                 requests += 1
                 guard let contURL = makeURL("\(base)/_/\(parent).json", query: query),
                       let contData = await fetch(contURL),
-                      let contParsed = parseRedditThread(contData) else { continue }
+                      let contParsed = parseRedditThread(contData) else { expansionFailed = true; continue }
                 // Fold the continuation subtree in through a temp
                 // collector walk of its comments is lossy (depths are
                 // already set), so append unseen lines directly.
@@ -740,7 +753,7 @@ enum ForumService {
                   let moreData = await fetch(moreURL),
                   let moreRoot = jsonObject(moreData),
                   let things = ((moreRoot["json"] as? [String: Any])?["data"] as? [String: Any])?["things"] as? [Any]
-            else { break }
+            else { expansionFailed = true; break }
             visitRedditThings(things, into: collector)
         }
         var comments = collector.comments.map { line -> ThreadLine in
@@ -752,7 +765,7 @@ enum ForumService {
         var thread = parsed.thread
         thread.comments = comments
         thread.truncated = !collector.pendingIDs.isEmpty || !collector.pendingContinue.isEmpty
-            || comments.count >= maxComments
+            || expansionFailed || comments.count >= maxComments
         return thread
     }
 
@@ -904,6 +917,11 @@ enum ForumService {
             }
             if offset < wanted.count, batches >= maxDiscourseBatches { truncated = true }
         }
+        // A batch that failed, or answered without some of its posts,
+        // leaves stream IDs unfetched; the thread is partial however
+        // the loop ended (desktop/Android parity: any unfetched
+        // stream ID truncates, including a failed final batch).
+        if wanted.contains(where: { !seen.contains($0) }) { truncated = true }
         if truncated || offset < wanted.count { truncated = true }
         return discourseThread(title: first.title, posts: posts, truncated: truncated)
     }
@@ -1114,7 +1132,13 @@ enum ForumService {
                 break
             }
             visited.insert(url.absoluteString)
-            guard let (html, finalURL) = await fetchText(url) else { break }
+            guard let (html, finalURL) = await fetchText(url) else {
+                // A page after the first failing to load leaves the
+                // thread partial. The first page failing still returns
+                // nil below, through the empty-messages guard.
+                if !messages.isEmpty { truncated = true }
+                break
+            }
             let page = parseGroupsIOTopic(html: html)
             if title.isEmpty { title = page.title }
             for message in page.messages {
