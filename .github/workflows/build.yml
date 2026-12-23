@@ -58,7 +58,7 @@ jobs:
       # there is no committed Package.resolved. xcodebuild re-resolves if
       # requirements changed, so a prefix restore is safe.
       - name: SwiftPM cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: SourcePackages
           key: spm-${{ runner.os }}-${{ hashFiles('BlindRSS.xcodeproj/project.pbxproj') }}
@@ -199,7 +199,7 @@ jobs:
           git clone --depth 1 https://github.com/cvs-health/ios-swiftui-accessibility-techniques.git "$RUNNER_TEMP/cvs"
 
       - name: a11y-check build cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/cvs/a11y-check/.build
           key: a11ycheck-${{ runner.os }}-v2
