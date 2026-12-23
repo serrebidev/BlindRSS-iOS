@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.42
+
+- Sky News podcast items are now playable. A Sky item whose summary links its Podfollow series page resolves to the matching episode audio in that series feed (an exact title match only, so the wrong episode is never attached), and a podcast-shaped item without the link falls back to its article page, at most five page fetches per feed refresh. A Sky item that cannot be resolved no longer carries its thumbnail image as a playable enclosure, so it stops offering a Play or Download action that could only fail. This is the iOS edition of the desktop and Android Sky resolution.
+- Discussion threads now say when they are truncated whenever part of the thread could not be loaded: a Lemmy page that stops parsing as a comment list, a Discourse batch that fails or answers without some of its posts (including a failed final batch), a Reddit expansion that fails, or a Groups.io page after the first that fails to load. Before, each of those quietly showed a partial thread as if it were complete. Threads that load in full are unchanged.
+
 ## 0.1.41
 
 - This American Life episodes no longer open with the show's subscription pitch and no longer end with its transcripts and privacy sign-off. The pitch ("Become a This American Life Partner to listen ad-free and receive regular bonus episodes.", plus its seasonal extra sentence) and the sign-off ("Transcripts are available at thisamericanlife.org / This American Life privacy policy. / Learn more about sponsor message choices.") are stripped from the episode show notes; the episode description and the act summaries around them stay.
