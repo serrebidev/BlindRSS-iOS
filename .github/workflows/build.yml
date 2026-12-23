@@ -150,7 +150,7 @@ jobs:
           zip -qry "BlindRSS-$VERSION-iOS.ipa" Payload
           ls -la *.ipa
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: ipa
@@ -209,7 +209,7 @@ jobs:
           cd "$RUNNER_TEMP/cvs/a11y-check" && swift build -c release 2>&1 | tail -3
           "$RUNNER_TEMP/cvs/a11y-check/.build/release/a11y-check" "$GITHUB_WORKSPACE/BlindRSS" | tee "$GITHUB_WORKSPACE/a11y-report.txt"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: a11y-report
