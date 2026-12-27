@@ -25,6 +25,7 @@ LOCALES = {
     "de": "de", "es": "es", "fr": "fr", "hi": "hi", "it": "it",
     "ja": "ja", "nl": "nl", "nl_BE": "nl-BE", "pl": "pl",
     "pt_BR": "pt-BR", "pt_PT": "pt-PT", "ru": "ru", "sv": "sv",
+    "tr": "tr",
     "zh_CN": "zh-Hans", "zh_TW": "zh-Hant",
 }
 
