@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.43
+
+- Turkish localization: the interface is now translated into Turkish (1,827 strings in the string catalog, including VoiceOver labels and hints), following the desktop edition's Turkish catalog so terms match across editions. Turkish appears automatically when the device language is Turkish; nothing changes for other languages.
+
 ## 0.1.42
 
 - Sky News podcast items are now playable. A Sky item whose summary links its Podfollow series page resolves to the matching episode audio in that series feed (an exact title match only, so the wrong episode is never attached), and a podcast-shaped item without the link falls back to its article page, at most five page fetches per feed refresh. A Sky item that cannot be resolved no longer carries its thumbnail image as a playable enclosure, so it stops offering a Play or Download action that could only fail. This is the iOS edition of the desktop and Android Sky resolution.
